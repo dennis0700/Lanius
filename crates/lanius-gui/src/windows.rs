@@ -238,3 +238,97 @@ pub fn open_url(url: &str) -> Result<(), String> {
         ))
     }
 }
+
+/// Replaces the DACL of the file or directory at `path` with a single entry
+/// granting full control to the current user, and stops it inheriting
+/// entries from its parent. Used for files that hold credentials, so other
+/// users on the machine cannot read them. Administrators can still take
+/// ownership, as with any file.
+///
+/// # Examples
+///
+/// ```ignore
+/// crate::windows::restrict_to_current_user(std::path::Path::new(r"C:\Users\me\AppData\Roaming\lanius\config.json"))?;
+/// ```
+pub fn restrict_to_current_user(path: &std::path::Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_ALL, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no
+    // closing; `token` is a valid out-pointer for the opened token handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // `u64` storage keeps the buffer suitably aligned for `TOKEN_USER`.
+    let mut buffer = vec![0u64; 64];
+    let mut needed = 0u32;
+    // SAFETY: `token` was opened above with TOKEN_QUERY; `buffer` is writable
+    // for the byte length passed, and `needed` is a valid out-pointer.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * 8) as u32,
+            &mut needed,
+        )
+    };
+    let query_error = std::io::Error::last_os_error();
+    // SAFETY: `token` is a handle this function opened and closes only here.
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return Err(query_error);
+    }
+    // SAFETY: on success the buffer starts with a `TOKEN_USER` whose `Sid`
+    // points into the same buffer, which stays alive until this returns.
+    let user_sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+
+    let access = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: GENERIC_ALL,
+        grfAccessMode: SET_ACCESS,
+        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: user_sid.cast(),
+        },
+    };
+    let mut acl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: one valid entry is passed; there is no old ACL to merge, and
+    // `acl` receives a LocalAlloc'd ACL that is freed below.
+    let status = unsafe { SetEntriesInAclW(1, &access, std::ptr::null(), &mut acl) };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let name = wide(path);
+    // SAFETY: `name` is a NUL-terminated UTF-16 path and `acl` is the valid
+    // ACL built above; owner, group and SACL are left unchanged (null).
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            acl,
+            std::ptr::null(),
+        )
+    };
+    // SAFETY: `acl` was allocated by `SetEntriesInAclW` and is freed once.
+    unsafe { LocalFree(acl.cast()) };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}

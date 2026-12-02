@@ -8,7 +8,8 @@
 
 - 以 UID/GID `65532`（非 root）运行，不含 shell 和包管理器；
 - 自带访问 Kiro HTTPS 所需的 CA 证书；
-- 监听 `0.0.0.0:18000`（已预设 `SERVER_HOST`/`SERVER_PORT`）；
+- 监听 `0.0.0.0:18000`（已预设 `SERVER_HOST`/`SERVER_PORT`；程序本身默认 `127.0.0.1`）；
+- 未提供 `PROXY_API_KEY` 时拒绝启动（没有内置默认值）；
 - `ENTRYPOINT` 为 `lanius`，因此 `docker run <image> probe "hi"` 会执行子命令；
 - 收到 `SIGTERM`（`docker stop` 和 Kubernetes 发送的信号）时优雅关闭。
 

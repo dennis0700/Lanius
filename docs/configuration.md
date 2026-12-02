@@ -15,9 +15,17 @@ default; this table mirrors it.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SERVER_HOST` | `0.0.0.0` | Bind address for the gateway's HTTP server. |
+| `SERVER_HOST` | `127.0.0.1` | Bind address for the gateway's HTTP server. Loopback-only by default; set `0.0.0.0` to listen on all interfaces (the container image does). |
 | `SERVER_PORT` | `18000` | Bind port. |
-| `PROXY_API_KEY` | *(insecure placeholder — must be set)* | Bearer key clients must present to Lanius. Validation fails if empty/whitespace. |
+| `PROXY_API_KEY` | *(none — required)* | Bearer key clients must present to Lanius (`Authorization: Bearer` or `x-api-key`). Startup fails if it is unset, empty, or a value published in the docs/examples. Generate one with `openssl rand -hex 32`. |
+| `MAX_CONCURRENT_REQUESTS` | `128` | Maximum number of authenticated API requests served at once. Further requests get `503` with `Retry-After: 1`. A streaming response holds its slot until the stream ends. |
+| `MAX_REQUEST_BODY_BYTES` | `52428800` (50 MiB) | Largest accepted request body; larger requests get `413`. |
+
+The API key is checked from the request headers before the body is read,
+so unauthenticated requests are rejected without reading or parsing their
+body. Only `GET /` and `GET /health` are public. Request headers must arrive
+within 30 seconds, the body may pause for at most 30 seconds between chunks,
+and the whole body must arrive within 300 seconds (fixed values).
 
 ## Kiro / AWS connection
 
@@ -83,12 +91,17 @@ used.
 
 `Config::validate()` fails startup (returns `GatewayError::Config`) if:
 
-- `PROXY_API_KEY` is empty or whitespace-only — clients could otherwise
-  authenticate with any key at all.
+- `PROXY_API_KEY` is unset, empty or whitespace-only, or one of the
+  published example values (such as `change-me-to-a-long-random-value`).
 - `KIRO_REGION` is empty or whitespace-only.
 - `SERVER_PORT` is `0`.
+- `MAX_CONCURRENT_REQUESTS` or `MAX_REQUEST_BODY_BYTES` is `0`.
 - `VPN_PROXY_URL` is set but doesn't start with one of the four accepted
   schemes.
+
+`server::serve` and `server::spawn` run the same checks themselves (`spawn`
+accepts port `0` for an ephemeral port), so embedding applications cannot
+start an insecure gateway by skipping `validate()`.
 
 ## URL templates
 

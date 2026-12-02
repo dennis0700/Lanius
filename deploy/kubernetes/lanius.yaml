@@ -8,7 +8,7 @@ metadata:
   name: lanius
 type: Opaque
 stringData:
-  PROXY_API_KEY: change-me-to-a-long-random-value   # openssl rand -hex 32
+  PROXY_API_KEY: change-me-to-a-long-random-value   # openssl rand -hex 32; the placeholder is refused at startup
   KIRO_API_KEY: ksk_xxxxxxxx                         # comma-separate several keys
 ---
 apiVersion: apps/v1

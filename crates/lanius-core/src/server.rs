@@ -12,20 +12,28 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, HttpBody, to_bytes};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use hyper::body::{Frame, SizeHint};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
 use serde_json::json;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
+use tower_http::timeout::{RequestBodyDeadlineLayer, RequestBodyTimeoutLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::api::{AnthropicState, ErrorDetail, OpenAiState, anthropic_router, openai_router};
@@ -67,11 +75,7 @@ impl AppState {
     // task to refresh it from the live Kiro catalog (best-effort; failures
     // just keep the fallback list).
     async fn initialize(config: Config) -> Result<Self> {
-        if config.proxy_api_key.trim().is_empty() || config.region.trim().is_empty() {
-            return Err(GatewayError::Config(
-                "proxy API key and region must not be empty".into(),
-            ));
-        }
+        config.validate_for_listen()?;
         let config = Arc::new(config);
         let auth_manager = Arc::new(AuthManager::new((*config).clone())?);
         let http_client = Arc::new(KiroHttpClient::new(auth_manager.clone(), &config)?);
@@ -142,9 +146,12 @@ impl AppState {
 
 // Assembles the full router: merges the OpenAI and Anthropic route sets with
 // the gateway-level `/usage` and `/account` endpoints, then layers on
-// (innermost to outermost) model-id rewriting for Claude clients, local-only
-// CORS, request tracing, and panic-to-500 recovery.
+// (innermost to outermost) model-id rewriting for Claude clients, the
+// pre-body API-key/concurrency guard, failure logging, local-only CORS,
+// request tracing, panic-to-500 recovery, and request-body limits.
 fn app(state: AppState) -> Router {
+    let guard = ApiGuard::new(&state.config);
+    let body_limit = state.config.max_request_body_bytes;
     let openai = openai_router().with_state(state.openai_state());
     let anthropic = anthropic_router().with_state(state.anthropic_state());
     Router::new()
@@ -154,26 +161,146 @@ fn app(state: AppState) -> Router {
         .route("/account", get(account))
         .with_state(state)
         .layer(middleware::from_fn(model_id_format_middleware))
+        .layer(middleware::from_fn_with_state(guard, api_guard_middleware))
         .layer(middleware::from_fn(failed_response_log_middleware))
         .layer(local_cors())
         // Failures are logged by `failed_response_log_middleware`; disable
         // tower-http's own 5xx ERROR line so each failure is logged once.
         .layer(TraceLayer::new_for_http().on_failure(()))
         .layer(CatchPanicLayer::new())
+        // A client that stops sending its body mid-request, or trickles it,
+        // must not hold a connection and a concurrency slot indefinitely.
+        .layer(RequestBodyTimeoutLayer::new(REQUEST_BODY_IDLE_TIMEOUT))
+        .layer(RequestBodyDeadlineLayer::new(REQUEST_BODY_DEADLINE))
         // Axum's extractor default (2 MiB) is too small for requests with
-        // inline image/file attachments; raise it well above
-        // `kiro_max_payload_bytes` so oversized requests are rejected by our
-        // own trimming/error logic instead of failing before `Json<T>` runs.
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        // inline image/file attachments; `MAX_REQUEST_BODY_BYTES` (50 MiB by
+        // default) sits well above `kiro_max_payload_bytes` so oversized
+        // requests are rejected by our own trimming/error logic instead of
+        // failing before `Json<T>` runs.
+        .layer(DefaultBodyLimit::max(body_limit))
 }
 
-// Upper bound for the raw HTTP request body accepted by `Json<T>`
-// extractors across all routes. Deliberately larger than
-// `Config::kiro_max_payload_bytes` (the Kiro upstream payload limit) so that
-// large-but-legitimate requests (e.g. inline images) reach the business
-// logic, where `AUTO_TRIM_PAYLOAD`/explicit size checks can trim or reject
-// them with a proper error instead of axum rejecting the connection first.
-const MAX_REQUEST_BODY_BYTES: usize = 50 * 1024 * 1024;
+// Longest pause allowed between two chunks of a request body.
+const REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+// Longest time allowed to receive a whole request body.
+const REQUEST_BODY_DEADLINE: Duration = Duration::from_secs(300);
+// Longest time allowed to receive a request's headers, measured from when
+// the connection starts waiting for them (including idle keep-alive time).
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Routes reachable without the proxy API key: liveness/info probes only.
+fn is_public_route(path: &str) -> bool {
+    matches!(path, "/" | "/health")
+}
+
+// State for `api_guard_middleware`: the expected proxy API key and the
+// global pool of concurrent-request slots.
+#[derive(Clone)]
+struct ApiGuard {
+    proxy_api_key: Arc<str>,
+    slots: Arc<Semaphore>,
+}
+
+impl ApiGuard {
+    fn new(config: &Config) -> Self {
+        Self {
+            proxy_api_key: Arc::from(config.proxy_api_key.as_str()),
+            slots: Arc::new(Semaphore::new(config.max_concurrent_requests)),
+        }
+    }
+}
+
+// Rejects requests without a valid proxy API key (`Authorization: Bearer` or
+// `x-api-key`) using only the request headers, so unauthenticated callers
+// never get their body read or parsed. Authenticated requests then take a
+// slot from the global concurrency pool, or get 503 when none is free; the
+// slot is held until the response body has been fully sent, so a streaming
+// response keeps its slot for the life of the stream. Handlers still run
+// their own per-protocol key checks.
+async fn api_guard_middleware(
+    State(guard): State<ApiGuard>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if is_public_route(path) {
+        return next.run(request).await;
+    }
+    let anthropic = path.starts_with("/v1/messages");
+    if !request_has_api_key(request.headers(), &guard.proxy_api_key) {
+        return if anthropic {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"detail":{"type":"error","error":{
+                    "type":"authentication_error",
+                    "message":"Invalid or missing API key. Use x-api-key header or Authorization: Bearer."
+                }}})),
+            )
+                .into_response()
+        } else {
+            unauthorized()
+        };
+    }
+    let Ok(slot) = Arc::clone(&guard.slots).try_acquire_owned() else {
+        let message = "Too many concurrent requests; retry shortly.";
+        let body = if anthropic {
+            json!({"type":"error","error":{"type":"overloaded_error","message":message}})
+        } else {
+            json!({"detail":message})
+        };
+        let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return response;
+    };
+    let response = next.run(request).await;
+    let (parts, body) = response.into_parts();
+    Response::from_parts(
+        parts,
+        Body::new(SlotBody {
+            inner: body,
+            _slot: slot,
+        }),
+    )
+}
+
+// Whether `headers` carry `key` as `Authorization: Bearer <key>` or as
+// `x-api-key: <key>`, compared in constant time.
+fn request_has_api_key(headers: &HeaderMap, key: &str) -> bool {
+    let x_api_key = headers
+        .get("x-api-key")
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), key.as_bytes()));
+    // Non-short-circuiting `|` so both checks always run.
+    x_api_key | authorized(headers, key)
+}
+
+// A response body that keeps a concurrency slot until it is dropped, i.e.
+// until hyper has finished sending it or the client went away.
+struct SlotBody {
+    inner: Body,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl HttpBody for SlotBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 // Logs every non-success response with its method, path, status, latency
 // and (when a handler attached one) the operator-facing `ErrorDetail`, so
@@ -362,19 +489,22 @@ fn gateway_response(error: &GatewayError, prefix: &str) -> Response {
 }
 
 // Checks the `Authorization: Bearer <key>` header against the configured
-// proxy API key using a constant-time comparison (XOR-accumulate over every
-// byte position) to avoid leaking key length/content via timing side
-// channels.
+// proxy API key in constant time.
 fn authorized(headers: &HeaderMap, key: &str) -> bool {
     let supplied = headers
         .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
+        .map(HeaderValue::as_bytes)
         .unwrap_or_default();
     let expected = format!("Bearer {key}");
+    constant_time_eq(supplied, expected.as_bytes())
+}
+
+// Compares two byte strings without an early exit, so the time taken does
+// not reveal how much of a supplied key matched.
+fn constant_time_eq(supplied: &[u8], expected: &[u8]) -> bool {
     let mut difference = supplied.len() ^ expected.len();
-    for (index, byte) in expected.bytes().enumerate() {
-        difference |=
-            usize::from(byte ^ supplied.as_bytes().get(index).copied().unwrap_or_default());
+    for (index, byte) in expected.iter().enumerate() {
+        difference |= usize::from(byte ^ supplied.get(index).copied().unwrap_or_default());
     }
     difference == 0
 }
@@ -390,7 +520,10 @@ fn unauthorized() -> Response {
 /// Binds to the configured host/port and serves the gateway until `shutdown`
 /// resolves. This call blocks for the lifetime of the server; use [`spawn`]
 /// instead if you need a handle to control shutdown externally (e.g. from
-/// tests or an embedding application).
+/// tests or an embedding application). The configuration is checked before
+/// binding (the same rules as [`Config::validate`], except that port `0`
+/// binds an ephemeral port), so an insecure configuration such as a missing
+/// `PROXY_API_KEY` never starts listening.
 ///
 /// # Examples
 ///
@@ -399,7 +532,7 @@ fn unauthorized() -> Response {
 /// use lanius_core::Config;
 ///
 /// # async fn example() {
-/// let config = Config::default();
+/// let config = Config { proxy_api_key: "a-unique-random-secret".into(), ..Config::default() };
 /// let shutdown = async { tokio::signal::ctrl_c().await.ok(); };
 /// serve(config, shutdown).await.expect("server failed");
 /// # }
@@ -408,6 +541,7 @@ pub async fn serve(
     config: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    config.validate_for_listen()?;
     let address: SocketAddr = format!("{}:{}", config.server_host, config.server_port)
         .parse()
         .map_err(|error| GatewayError::Config(format!("invalid server bind address: {error}")))?;
@@ -433,7 +567,11 @@ impl GatewayHandle {
     /// use lanius_core::Config;
     ///
     /// # async fn example() {
-    /// let config = Config { server_port: 0, ..Config::default() };
+    /// let config = Config {
+    ///     server_port: 0,
+    ///     proxy_api_key: "a-unique-random-secret".into(),
+    ///     ..Config::default()
+    /// };
     /// let handle = spawn(config).await.expect("spawn failed");
     /// println!("listening on {}", handle.local_addr());
     /// # }
@@ -453,7 +591,11 @@ impl GatewayHandle {
     /// use lanius_core::Config;
     ///
     /// # async fn example() {
-    /// let config = Config { server_port: 0, ..Config::default() };
+    /// let config = Config {
+    ///     server_port: 0,
+    ///     proxy_api_key: "a-unique-random-secret".into(),
+    ///     ..Config::default()
+    /// };
     /// let handle = spawn(config).await.expect("spawn failed");
     /// handle.shutdown().await.expect("shutdown failed");
     /// # }
@@ -472,7 +614,9 @@ impl GatewayHandle {
 /// background `tokio` task, returning immediately with a [`GatewayHandle`]
 /// that can later be used to shut it down gracefully. Prefer this over
 /// [`serve`] when the caller needs to keep control of its own task (e.g.
-/// integration tests spawning an ephemeral server).
+/// integration tests spawning an ephemeral server). The configuration is
+/// checked before binding, like [`serve`]; port `0` is accepted here and
+/// binds an ephemeral port.
 ///
 /// # Examples
 ///
@@ -482,12 +626,17 @@ impl GatewayHandle {
 ///
 /// # async fn example() {
 /// // A port of 0 lets the OS assign an ephemeral port, useful for tests.
-/// let config = Config { server_port: 0, ..Config::default() };
+/// let config = Config {
+///     server_port: 0,
+///     proxy_api_key: "a-unique-random-secret".into(),
+///     ..Config::default()
+/// };
 /// let handle = spawn(config).await.expect("spawn failed");
 /// handle.shutdown().await.expect("shutdown failed");
 /// # }
 /// ```
 pub async fn spawn(config: Config) -> Result<GatewayHandle> {
+    config.validate_for_listen()?;
     let address: SocketAddr = format!("{}:{}", config.server_host, config.server_port)
         .parse()
         .map_err(|error| GatewayError::Config(format!("invalid server bind address: {error}")))?;
@@ -508,15 +657,60 @@ pub async fn spawn(config: Config) -> Result<GatewayHandle> {
 }
 
 // Shared implementation behind `serve`/`spawn`: initializes `AppState` and
-// serves the router with graceful shutdown.
+// serves the router over HTTP/1 until `shutdown` resolves, then waits for
+// in-flight connections to finish. This replaces `axum::serve` only to set a
+// header read timeout, which axum does not expose: without one a client can
+// hold a connection open by never finishing its request headers.
 async fn run(
     listener: tokio::net::TcpListener,
     config: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let state = AppState::initialize(config).await?;
-    let server = axum::serve(listener, app(state.clone())).with_graceful_shutdown(shutdown);
-    server.await.map_err(GatewayError::Io)
+    let router = app(state);
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT);
+    let connections = GracefulShutdown::new();
+    let mut shutdown = std::pin::pin!(shutdown);
+    loop {
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    handle_accept_error(error).await;
+                    continue;
+                }
+            },
+            () = &mut shutdown => break,
+        };
+        let service = TowerToHyperService::new(router.clone());
+        let connection = connections.watch(http.serve_connection(TokioIo::new(stream), service));
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                tracing::debug!("connection closed with error: {error}");
+            }
+        });
+    }
+    drop(listener);
+    connections.shutdown().await;
+    Ok(())
+}
+
+// Mirrors `axum::serve`: errors for a single failed connection are ignored,
+// while anything else (e.g. running out of file descriptors) is logged and
+// accepting pauses briefly instead of spinning.
+async fn handle_accept_error(error: std::io::Error) {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    ) {
+        return;
+    }
+    tracing::error!("accept error: {error}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
 #[cfg(test)]
@@ -529,6 +723,7 @@ mod tests {
         let config = Config {
             server_host: "127.0.0.1".into(),
             server_port: 0,
+            proxy_api_key: "test-key".into(),
             ..Config::default()
         };
         let handle = spawn(config)
@@ -776,10 +971,14 @@ mod tests {
 
     // Full router with state built directly (no background model refresh).
     fn test_app() -> Router {
-        let config = Arc::new(Config {
+        test_app_with(Config {
             proxy_api_key: "test-key".into(),
             ..Config::default()
-        });
+        })
+    }
+
+    fn test_app_with(config: Config) -> Router {
+        let config = Arc::new(config);
         let auth_manager = Arc::new(
             AuthManager::new((*config).clone())
                 .unwrap_or_else(|error| panic!("auth manager must construct: {error}")),
@@ -855,7 +1054,7 @@ mod tests {
         // 60 MiB exceeds MAX_REQUEST_BODY_BYTES (50 MiB) itself, so this
         // must still be rejected -- the cap is a real limit, not infinite.
         let (request, len) = image_request(60 * 1024 * 1024);
-        assert!(len > MAX_REQUEST_BODY_BYTES);
+        assert!(len > crate::config::DEFAULT_MAX_REQUEST_BODY_BYTES);
 
         let response = test_app()
             .oneshot(request)
@@ -930,5 +1129,185 @@ mod tests {
             "each failure is logged exactly once: {:?}",
             logs.lines()
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_and_serve_refuse_a_missing_or_published_proxy_key() {
+        for key in ["", "my-super-secret-password-123"] {
+            let config = Config {
+                server_host: "127.0.0.1".into(),
+                server_port: 0,
+                proxy_api_key: key.into(),
+                ..Config::default()
+            };
+            assert!(
+                matches!(spawn(config.clone()).await, Err(GatewayError::Config(_))),
+                "spawn must refuse {key:?}"
+            );
+            let config = Config {
+                server_port: 18000,
+                ..config
+            };
+            assert!(
+                matches!(serve(config, async {}).await, Err(GatewayError::Config(_))),
+                "serve must refuse {key:?}"
+            );
+        }
+    }
+
+    // A request body that records whether anything tried to read it.
+    fn tracked_body(read: Arc<std::sync::atomic::AtomicBool>) -> Body {
+        let stream = futures::stream::poll_fn(move |_| {
+            read.store(true, std::sync::atomic::Ordering::SeqCst);
+            Poll::Ready(Some(Ok::<_, std::convert::Infallible>(
+                bytes::Bytes::from_static(b"{not json"),
+            )))
+        });
+        Body::from_stream(stream)
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_requests_are_rejected_before_the_body_is_read() {
+        let app = test_app();
+        for (path, wrong_key) in [
+            ("/v1/chat/completions", None),
+            ("/v1/responses", Some("Bearer nope")),
+            ("/v1/messages", None),
+            ("/v1/messages/count_tokens", Some("nope")),
+            ("/usage", None),
+        ] {
+            let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut request = request(Method::POST, path, tracked_body(Arc::clone(&read)));
+            if let Some(value) = wrong_key {
+                let name = if value.starts_with("Bearer") {
+                    header::AUTHORIZATION.as_str()
+                } else {
+                    "x-api-key"
+                };
+                request
+                    .headers_mut()
+                    .insert(name, HeaderValue::from_static(value));
+            }
+            let response = app
+                .clone()
+                .oneshot(request)
+                .await
+                .unwrap_or_else(|never| match never {});
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert!(
+                !read.load(std::sync::atomic::Ordering::SeqCst),
+                "{path}: the body of an unauthenticated request must never be read"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn health_and_root_stay_public() {
+        let app = test_app();
+        for path in ["/", "/health"] {
+            let response = app
+                .clone()
+                .oneshot(request(Method::GET, path, Body::empty()))
+                .await
+                .unwrap_or_else(|never| match never {});
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_style_x_api_key_passes_the_guard() {
+        let mut request = request(
+            Method::POST,
+            "/v1/messages/count_tokens",
+            Body::from(r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#),
+        );
+        request
+            .headers_mut()
+            .insert("x-api-key", HeaderValue::from_static("test-key"));
+        let response = test_app()
+            .oneshot(request)
+            .await
+            .unwrap_or_else(|never| match never {});
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_body_limit_follows_the_configuration() {
+        let app = test_app_with(Config {
+            proxy_api_key: "test-key".into(),
+            max_request_body_bytes: 1024,
+            ..Config::default()
+        });
+        let (request, len) = image_request(4096);
+        assert!(len > 1024);
+        let response = app
+            .oneshot(request)
+            .await
+            .unwrap_or_else(|never| match never {});
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_beyond_the_limit_get_503_until_a_slot_frees() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let router = {
+            let release = Arc::clone(&release);
+            let entered = Arc::clone(&entered);
+            Router::new()
+                .route(
+                    "/v1/slow",
+                    get(move || {
+                        let release = Arc::clone(&release);
+                        let entered = Arc::clone(&entered);
+                        async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            "done"
+                        }
+                    }),
+                )
+                .route("/v1/fast", get(|| async { "fast" }))
+                .layer(middleware::from_fn_with_state(
+                    ApiGuard::new(&Config {
+                        proxy_api_key: "test-key".into(),
+                        max_concurrent_requests: 1,
+                        ..Config::default()
+                    }),
+                    api_guard_middleware,
+                ))
+        };
+        let authed = |path: &str| {
+            let mut request = request(Method::GET, path, Body::empty());
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer test-key"),
+            );
+            request
+        };
+
+        let slow = tokio::spawn(router.clone().oneshot(authed("/v1/slow")));
+        entered.notified().await;
+        let busy = router
+            .clone()
+            .oneshot(authed("/v1/fast"))
+            .await
+            .unwrap_or_else(|never| match never {});
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[header::RETRY_AFTER], "1");
+
+        release.notify_one();
+        let slow = slow
+            .await
+            .unwrap_or_else(|error| panic!("slow request task failed: {error}"))
+            .unwrap_or_else(|never| match never {});
+        // The slot is held until the response body is consumed.
+        assert_eq!(&body_bytes(slow).await[..], b"done");
+
+        let fast = router
+            .oneshot(authed("/v1/fast"))
+            .await
+            .unwrap_or_else(|never| match never {});
+        assert_eq!(fast.status(), StatusCode::OK);
     }
 }

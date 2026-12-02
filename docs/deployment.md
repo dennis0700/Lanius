@@ -326,7 +326,7 @@ userdel lanius
 |---|---|
 | `status=203/EXEC` | Wrong architecture binary, missing execute bit, or `/opt` mounted `noexec`. Check with `file /opt/lanius/lanius`. |
 | `status=217/USER` | The `lanius` user doesn't exist. Run the `useradd` step. |
-| Exits immediately, log mentions `PROXY_API_KEY` | Config validation failed. The key is required and can't be empty. |
+| Exits immediately, log mentions `PROXY_API_KEY` | Config validation failed. The key is required, can't be empty, and can't be an example value from the docs. |
 | `Permission denied` / `Read-only file system` on the credentials file | File isn't owned by `lanius`, or it sits outside `ReadWritePaths`. See [Credentials outside `/opt/lanius`](#credentials-outside-optlanius). |
 | `Address already in use` | Another process owns `SERVER_PORT`. Find it with `ss -ltnp`. |
 | Upstream 401/403 in logs | Credentials expired or were revoked. Log in again elsewhere and copy the new file. |

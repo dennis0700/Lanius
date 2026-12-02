@@ -304,7 +304,7 @@ userdel lanius
 |---|---|
 | `status=203/EXEC` | 二进制架构不匹配、缺少执行权限，或 `/opt` 以 `noexec` 挂载。用 `file /opt/lanius/lanius` 检查。 |
 | `status=217/USER` | `lanius` 用户不存在。执行 `useradd` 那一步。 |
-| 立即退出，日志提到 `PROXY_API_KEY` | 配置校验失败。该密钥为必填项且不能为空。 |
+| 立即退出，日志提到 `PROXY_API_KEY` | 配置校验失败。该密钥为必填项，不能为空，也不能使用文档中的示例值。 |
 | 凭据文件报 `Permission denied` / `Read-only file system` | 文件不属于 `lanius`，或不在 `ReadWritePaths` 内。参见 [凭据位于 `/opt/lanius` 之外](#凭据位于-optlanius-之外)。 |
 | `Address already in use` | 其他进程占用了 `SERVER_PORT`。用 `ss -ltnp` 查找。 |
 | 日志中出现上游 401/403 | 凭据已过期或被吊销。在其他机器重新登录后复制新文件。 |

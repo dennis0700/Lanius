@@ -8,7 +8,9 @@ The repo-root [`Dockerfile`](../Dockerfile) builds the headless gateway
 
 - runs as UID/GID `65532` (non-root), with no shell or package manager;
 - includes CA certificates for HTTPS to Kiro;
-- listens on `0.0.0.0:18000` (`SERVER_HOST`/`SERVER_PORT` are preset);
+- listens on `0.0.0.0:18000` (`SERVER_HOST`/`SERVER_PORT` are preset; the
+  binary itself defaults to `127.0.0.1`);
+- refuses to start without a `PROXY_API_KEY` (there is no built-in default);
 - uses `lanius` as the `ENTRYPOINT`, so `docker run <image> probe "hi"` runs a
   subcommand;
 - shuts down gracefully on `SIGTERM` (what `docker stop` and Kubernetes send).

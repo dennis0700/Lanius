@@ -27,6 +27,9 @@ FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=builder /lanius /usr/local/bin/lanius
 # Writable home of the nonroot user; DEBUG_DIR (default `debug_logs`) is
 # resolved relative to it.
+# The binary defaults to 127.0.0.1; a container must listen on all
+# interfaces to be reachable. PROXY_API_KEY has no default: the gateway
+# refuses to start until one is supplied at run time.
 WORKDIR /home/nonroot
 USER 65532:65532
 ENV SERVER_HOST=0.0.0.0 \

@@ -10,9 +10,13 @@ Lanius 完全通过环境变量进行配置（如果工作目录中存在 `.env`
 
 | 变量 | 默认值 | 用途 |
 |---|---|---|
-| `SERVER_HOST` | `0.0.0.0` | 网关 HTTP 服务器的绑定地址。 |
+| `SERVER_HOST` | `127.0.0.1` | 网关 HTTP 服务器的绑定地址。默认只监听本机回环地址；设为 `0.0.0.0` 可监听所有网卡（容器镜像已这样设置）。 |
 | `SERVER_PORT` | `18000` | 绑定端口。 |
-| `PROXY_API_KEY` | *(不安全的占位值，必须设置)* | 客户端访问 Lanius 时必须提供的 Bearer 密钥。为空或仅含空白字符时校验失败。 |
+| `PROXY_API_KEY` | *（无，必须设置）* | 客户端访问 Lanius 时必须提供的密钥（`Authorization: Bearer` 或 `x-api-key`）。未设置、为空，或使用文档/示例中公开过的值时拒绝启动。可用 `openssl rand -hex 32` 生成。 |
+| `MAX_CONCURRENT_REQUESTS` | `128` | 同时处理的已认证 API 请求上限。超出的请求返回 `503` 和 `Retry-After: 1`。流式响应在流结束前一直占用名额。 |
+| `MAX_REQUEST_BODY_BYTES` | `52428800`（50 MiB） | 允许的最大请求体，超出返回 `413`。 |
+
+密钥在读取请求体之前就根据请求头校验，未认证的请求不会被读取或解析请求体。只有 `GET /` 和 `GET /health` 是公开的。请求头须在 30 秒内收完，请求体两段数据之间最多停顿 30 秒，整个请求体须在 300 秒内收完（固定值）。
 
 ## Kiro / AWS 连接
 
@@ -70,9 +74,12 @@ Lanius 完全通过环境变量进行配置（如果工作目录中存在 `.env`
 
 在以下情况下，`Config::validate()` 会使启动失败（返回 `GatewayError::Config`）：
 
-- `PROXY_API_KEY` 为空或仅含空白字符，否则客户端可以使用任意密钥通过认证。
+- `PROXY_API_KEY` 未设置、为空或仅含空白字符，或是公开的示例值（如 `change-me-to-a-long-random-value`）。
 - `KIRO_REGION` 为空或仅含空白字符。
 - `SERVER_PORT` 为 `0`。
+- `MAX_CONCURRENT_REQUESTS` 或 `MAX_REQUEST_BODY_BYTES` 为 `0`。
+
+`server::serve` 和 `server::spawn` 自身也会执行同样的校验（`spawn` 允许端口 `0` 以绑定临时端口），嵌入方即使不调用 `validate()` 也无法启动不安全的网关。
 - 设置了 `VPN_PROXY_URL`，但它不以四种可接受的协议之一开头。
 
 ## URL 模板

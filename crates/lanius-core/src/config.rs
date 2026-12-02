@@ -125,10 +125,30 @@ pub fn fallback_models() -> Vec<&'static str> {
     ]
 }
 
-/// Default bind host when `SERVER_HOST` is not set.
-pub const DEFAULT_SERVER_HOST: &str = "0.0.0.0";
+/// Default bind host when `SERVER_HOST` is not set. Loopback-only, so a
+/// misconfigured install is not reachable from the network; containers set
+/// `SERVER_HOST=0.0.0.0` explicitly.
+pub const DEFAULT_SERVER_HOST: &str = "127.0.0.1";
 /// Default bind port when `SERVER_PORT` is not set.
 pub const DEFAULT_SERVER_PORT: u16 = 18000;
+/// Default maximum number of authenticated API requests served at once
+/// (`MAX_CONCURRENT_REQUESTS`). A streaming request holds its slot until the
+/// stream ends.
+pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 128;
+/// Default upper bound for a raw HTTP request body (`MAX_REQUEST_BODY_BYTES`).
+/// Deliberately larger than `kiro_max_payload_bytes` so large-but-legitimate
+/// requests (e.g. inline images) reach the trimming/size checks instead of
+/// being rejected at the HTTP boundary.
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 50 * 1024 * 1024;
+
+/// Proxy API keys published in this repository's docs, examples, or older
+/// builds. Startup refuses them because anyone can read them.
+const KNOWN_PLACEHOLDER_PROXY_API_KEYS: &[&str] = &[
+    "my-super-secret-password-123",
+    "change-me-to-a-long-random-value",
+    "change-me",
+    "changeme",
+];
 
 /// Controls how much internal debug logging/dumping the gateway performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -179,8 +199,14 @@ pub struct Config {
     /// Port the HTTP server binds to.
     pub server_port: u16,
     /// Shared-secret API key that clients must present as a Bearer token to
-    /// use this gateway.
+    /// use this gateway. There is no default: startup fails while it is
+    /// empty or a known placeholder.
     pub proxy_api_key: String,
+    /// Maximum number of authenticated API requests served concurrently;
+    /// further requests get `503` until a slot frees up.
+    pub max_concurrent_requests: usize,
+    /// Maximum accepted HTTP request body size, in bytes.
+    pub max_request_body_bytes: usize,
 
     /// Optional HTTP/HTTPS/SOCKS5 proxy URL used for all upstream Kiro requests.
     pub vpn_proxy_url: Option<String>,
@@ -249,7 +275,9 @@ impl Default for Config {
         Self {
             server_host: DEFAULT_SERVER_HOST.to_string(),
             server_port: DEFAULT_SERVER_PORT,
-            proxy_api_key: "my-super-secret-password-123".to_string(),
+            proxy_api_key: String::new(),
+            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             vpn_proxy_url: None,
             kiro_api_key: None,
             refresh_token: None,
@@ -298,6 +326,10 @@ impl Config {
             server_host: env_string("SERVER_HOST").unwrap_or(d.server_host),
             server_port: env_parse("SERVER_PORT").unwrap_or(d.server_port),
             proxy_api_key: env_string("PROXY_API_KEY").unwrap_or(d.proxy_api_key),
+            max_concurrent_requests: env_parse("MAX_CONCURRENT_REQUESTS")
+                .unwrap_or(d.max_concurrent_requests),
+            max_request_body_bytes: env_parse("MAX_REQUEST_BODY_BYTES")
+                .unwrap_or(d.max_request_body_bytes),
 
             vpn_proxy_url: env_string("VPN_PROXY_URL"),
 
@@ -447,34 +479,69 @@ impl Config {
     }
 
     /// Validates invariants that must hold before the server starts serving
-    /// traffic (non-empty proxy key/region, non-zero port, well-formed proxy
-    /// URL scheme). Returns a [`crate::error::GatewayError::Config`] on the
-    /// first violation found.
+    /// traffic (a non-empty proxy key that is not a published placeholder,
+    /// non-empty region, non-zero port and limits, well-formed proxy URL
+    /// scheme). Returns a [`crate::error::GatewayError::Config`] on the
+    /// first violation found. [`crate::server::serve`] and
+    /// [`crate::server::spawn`] call this themselves.
     ///
     /// # Examples
     ///
     /// ```
     /// use lanius_core::Config;
     ///
-    /// assert!(Config::default().validate().is_ok());
+    /// // No proxy key is configured by default.
+    /// assert!(Config::default().validate().is_err());
+    ///
+    /// let ok = Config { proxy_api_key: "a-unique-random-secret".into(), ..Default::default() };
+    /// assert!(ok.validate().is_ok());
     ///
     /// let bad = Config { proxy_api_key: "  ".into(), ..Default::default() };
     /// assert!(bad.validate().is_err());
     /// ```
     pub fn validate(&self) -> crate::error::Result<()> {
+        if self.server_port == 0 {
+            return Err(crate::error::GatewayError::Config(
+                "SERVER_PORT must not be 0".into(),
+            ));
+        }
+        self.validate_for_listen()
+    }
+
+    /// The checks [`Config::validate`] performs, minus the non-zero port
+    /// rule: [`crate::server::spawn`] accepts port `0` to bind an ephemeral
+    /// port, but must still refuse an insecure configuration.
+    pub(crate) fn validate_for_listen(&self) -> crate::error::Result<()> {
         use crate::error::GatewayError;
 
-        if self.proxy_api_key.trim().is_empty() {
+        let key = self.proxy_api_key.trim();
+        if key.is_empty() {
             return Err(GatewayError::Config(
-                "PROXY_API_KEY must not be empty; clients could otherwise authenticate with any key"
+                "PROXY_API_KEY is not set; generate one with `openssl rand -hex 32`".into(),
+            ));
+        }
+        if KNOWN_PLACEHOLDER_PROXY_API_KEYS
+            .iter()
+            .any(|placeholder| key.eq_ignore_ascii_case(placeholder))
+        {
+            return Err(GatewayError::Config(
+                "PROXY_API_KEY is a published example value; generate a unique one with \
+                 `openssl rand -hex 32`"
                     .into(),
             ));
         }
         if self.region.trim().is_empty() {
             return Err(GatewayError::Config("KIRO_REGION must not be empty".into()));
         }
-        if self.server_port == 0 {
-            return Err(GatewayError::Config("SERVER_PORT must not be 0".into()));
+        if self.max_concurrent_requests == 0 {
+            return Err(GatewayError::Config(
+                "MAX_CONCURRENT_REQUESTS must not be 0".into(),
+            ));
+        }
+        if self.max_request_body_bytes == 0 {
+            return Err(GatewayError::Config(
+                "MAX_REQUEST_BODY_BYTES must not be 0".into(),
+            ));
         }
         if let Some(url) = &self.vpn_proxy_url {
             if !(url.starts_with("http://")
@@ -566,8 +633,11 @@ mod tests {
     #[test]
     fn defaults_match_documented_values() {
         let c = Config::default();
-        assert_eq!(c.server_host, "0.0.0.0");
+        assert_eq!(c.server_host, "127.0.0.1");
         assert_eq!(c.server_port, 18000);
+        assert!(c.proxy_api_key.is_empty(), "there is no built-in proxy key");
+        assert_eq!(c.max_concurrent_requests, 128);
+        assert_eq!(c.max_request_body_bytes, 50 * 1024 * 1024);
         assert_eq!(c.region, "us-east-1");
         assert_eq!(c.tool_description_max_length, 10_000);
         assert_eq!(c.kiro_max_payload_bytes, 600_000);
@@ -592,6 +662,13 @@ mod tests {
         assert!(DebugMode::Errors.is_enabled());
     }
 
+    fn keyed() -> Config {
+        Config {
+            proxy_api_key: "unit-test-unique-key".into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn validate_rejects_empty_api_key() {
         let cfg = Config {
@@ -602,10 +679,58 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_missing_and_published_api_keys() {
+        assert!(
+            Config::default().validate().is_err(),
+            "an unset PROXY_API_KEY must refuse to start"
+        );
+        for placeholder in [
+            "my-super-secret-password-123",
+            "change-me-to-a-long-random-value",
+            " CHANGE-ME ",
+        ] {
+            let cfg = Config {
+                proxy_api_key: placeholder.into(),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err(), "{placeholder:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_zero_limits() {
+        let cfg = Config {
+            max_concurrent_requests: 0,
+            ..keyed()
+        };
+        assert!(cfg.validate().is_err());
+        let cfg = Config {
+            max_request_body_bytes: 0,
+            ..keyed()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn listen_validation_allows_an_ephemeral_port_only() {
+        let cfg = Config {
+            server_port: 0,
+            ..keyed()
+        };
+        assert!(cfg.validate().is_err());
+        assert!(cfg.validate_for_listen().is_ok());
+        let cfg = Config {
+            server_port: 0,
+            ..Default::default()
+        };
+        assert!(cfg.validate_for_listen().is_err());
+    }
+
+    #[test]
     fn validate_rejects_bad_proxy_scheme() {
         let cfg = Config {
             vpn_proxy_url: Some("ftp://nope".into()),
-            ..Default::default()
+            ..keyed()
         };
         assert!(cfg.validate().is_err());
 
@@ -617,15 +742,15 @@ mod tests {
         ] {
             let cfg = Config {
                 vpn_proxy_url: Some(ok.into()),
-                ..Default::default()
+                ..keyed()
             };
             assert!(cfg.validate().is_ok(), "{ok} should be accepted");
         }
     }
 
     #[test]
-    fn validate_accepts_default() {
-        assert!(Config::default().validate().is_ok());
+    fn validate_accepts_default_with_a_key() {
+        assert!(keyed().validate().is_ok());
     }
 
     #[test]

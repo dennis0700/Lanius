@@ -308,9 +308,11 @@ pub(crate) async fn load_config_from(config_path: &std::path::Path) -> Result<Ap
 }
 
 /// Persists `config` to its standard on-disk location as pretty-printed
-/// JSON, creating the parent application data directory if it does not yet
-/// exist. This performs real filesystem writes and should be called from an
-/// async context (it uses `tokio::fs`), never assumed to be instantaneous.
+/// JSON readable only by the current user (see [`save_config_to`]),
+/// creating the parent application data directory if it does not yet
+/// exist. This performs real filesystem writes on a blocking thread and
+/// should be called from an async context, never assumed to be
+/// instantaneous.
 ///
 /// # Examples
 ///
@@ -323,23 +325,74 @@ pub async fn save_config(config: &AppConfig) -> Result<(), String> {
     save_config_to(&get_config_path()?, config).await
 }
 
+/// Persists `config` to `config_path` as pretty-printed JSON. The file holds
+/// credentials (`proxy_api_key`, `refresh_token`, `kiro_api_key`), so it is
+/// written owner-only: a missing parent directory is created as `0700` on
+/// Unix, the JSON goes to a `0600` temp file that is renamed into place
+/// (readers never see a partial file, and permissions are never briefly
+/// wider), and on Windows the file's ACL is reduced to the current user.
+/// Replacing the file this way also tightens an existing file that was saved
+/// with wider permissions by older builds.
 pub(crate) async fn save_config_to(
     config_path: &std::path::Path,
     config: &AppConfig,
 ) -> Result<(), String> {
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent)
-            .await
+    let content = serde_json::to_vec_pretty(config)
+        .map_err(|e| format!("Failed to serialize config: {}", e))?;
+    let path = config_path.to_path_buf();
+    tokio::task::spawn_blocking(move || write_private_file(&path, &content))
+        .await
+        .map_err(|e| format!("Failed to write config file: {}", e))?
+}
+
+fn write_private_file(path: &std::path::Path, content: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if !parent.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(parent)
             .map_err(|e| format!("Failed to create config directory: {}", e))?;
+        #[cfg(windows)]
+        crate::windows::restrict_to_current_user(parent)
+            .map_err(|e| format!("Failed to restrict config directory: {}", e))?;
     }
 
-    let content = serde_json::to_string_pretty(config)
-        .map_err(|e| format!("Failed to serialize config: {}", e))?;
-
-    fs::write(config_path, content)
-        .await
-        .map_err(|e| format!("Failed to write config file: {}", e))?;
-
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("Invalid config path: {}", path.display()))?;
+    let temp = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        crate::windows::restrict_to_current_user(&temp)?;
+        std::fs::rename(&temp, path)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("Failed to write config file: {}", e));
+    }
     Ok(())
 }
 
@@ -672,6 +725,43 @@ mod tests {
         assert_eq!(on_disk, "{\"server_port\": 1234}");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_config_is_private_and_tightens_an_existing_wide_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("lanius-perm-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("nested").join("config.json");
+        let config = AppConfig {
+            proxy_api_key: "sk-secret".into(),
+            refresh_token: Some("refresh-secret".into()),
+            ..Default::default()
+        };
+
+        save_config_to(&path, &config).await.expect("save");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600, "config file must be owner-only");
+        assert_eq!(
+            mode(path.parent().unwrap()),
+            0o700,
+            "new directory must be owner-only"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_config_to(&path, &config).await.expect("re-save");
+        assert_eq!(mode(&path), 0o600, "re-saving must tighten a 0644 file");
+        assert_eq!(load_config_from(&path).await.unwrap(), config);
+
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name() != "config.json")
+            .collect();
+        assert!(leftovers.is_empty(), "temp files must not be left behind");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
