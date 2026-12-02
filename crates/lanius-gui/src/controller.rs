@@ -317,10 +317,8 @@ impl Controller {
         }
         crate::log_capture::apply_log_level(&config.log_level);
 
-        if needs_save {
-            if let Err(e) = config::save_config(&config).await {
-                tracing::warn!("failed to persist initialized config: {e}");
-            }
+        if needs_save && let Err(e) = config::save_config(&config).await {
+            tracing::warn!("failed to persist initialized config: {e}");
         }
 
         if let Err(e) = crate::autostart::apply(config.auto_launch) {

@@ -248,21 +248,20 @@ fn system_locale() -> String {
         if let Ok(output) = std::process::Command::new("defaults")
             .args(["read", "-g", "AppleLocale"])
             .output()
+            && output.status.success()
         {
-            if output.status.success() {
-                let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !value.is_empty() {
-                    return value;
-                }
+            let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !value.is_empty() {
+                return value;
             }
         }
     }
 
     for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(value) = std::env::var(key) {
-            if !value.is_empty() {
-                return value;
-            }
+        if let Ok(value) = std::env::var(key)
+            && !value.is_empty()
+        {
+            return value;
         }
     }
     String::new()

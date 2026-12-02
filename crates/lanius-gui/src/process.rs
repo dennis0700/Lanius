@@ -33,10 +33,10 @@ fn get_process_command(pid: u32) -> String {
     let output = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "command="])
         .output();
-    if let Ok(out) = output {
-        if out.status.success() {
-            return String::from_utf8_lossy(&out.stdout).trim().to_string();
-        }
+    if let Ok(out) = output
+        && out.status.success()
+    {
+        return String::from_utf8_lossy(&out.stdout).trim().to_string();
     }
     String::new()
 }
@@ -144,10 +144,10 @@ pub fn get_port_occupier(port: u16) -> Result<Option<PortOccupier>, String> {
                 if pid.is_none() {
                     pid = rest.trim().parse::<u32>().ok();
                 }
-            } else if let Some(rest) = line.strip_prefix('c') {
-                if process_name.is_empty() {
-                    process_name = rest.trim().to_string();
-                }
+            } else if let Some(rest) = line.strip_prefix('c')
+                && process_name.is_empty()
+            {
+                process_name = rest.trim().to_string();
             }
             if pid.is_some() && !process_name.is_empty() {
                 break;
@@ -262,10 +262,10 @@ fn is_self_owned_process(name: &str, command: &str) -> bool {
         return true;
     }
 
-    if let Some(exe) = command.split_whitespace().next() {
-        if SELF_OWNED_PROCESS_STEMS.contains(&normalize_process_stem(exe).as_str()) {
-            return true;
-        }
+    if let Some(exe) = command.split_whitespace().next()
+        && SELF_OWNED_PROCESS_STEMS.contains(&normalize_process_stem(exe).as_str())
+    {
+        return true;
     }
 
     command.to_ascii_lowercase().contains("lanius.app/")

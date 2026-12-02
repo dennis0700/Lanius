@@ -51,10 +51,9 @@ pub async fn wait_for_health(host: &str, port: u16, timeout: Duration) -> bool {
             .get(format!("http://{host}:{port}/health"))
             .send()
             .await
+            && response.status().is_success()
         {
-            if response.status().is_success() {
-                return true;
-            }
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -242,7 +241,7 @@ pub fn fmt_thousands(value: f64) -> String {
     let digits = rounded.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
