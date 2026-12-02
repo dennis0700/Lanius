@@ -1,9 +1,8 @@
 name: macOS Build
 
+# Tagged releases run this via release.yml, after CI passes.
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_call: {}
   workflow_dispatch: {}
 
 permissions:

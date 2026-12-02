@@ -1,0 +1,37 @@
+name: Release
+
+# Single entry point for tagged releases: the full CI suite must pass before
+# any platform build runs or uploads to the GitHub Release.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  linux:
+    needs: ci
+    uses: ./.github/workflows/linux-build.yml
+    secrets: inherit
+
+  macos:
+    needs: ci
+    uses: ./.github/workflows/macos-build.yml
+    secrets: inherit
+
+  windows:
+    needs: ci
+    uses: ./.github/workflows/windows-build.yml
+    secrets: inherit
