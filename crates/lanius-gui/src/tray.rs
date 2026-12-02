@@ -101,11 +101,14 @@ impl Tray {
         ])
         .map_err(|e| format!("Failed to build tray menu: {e}"))?;
 
-        let icon = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Lanius")
-            .with_icon(load_icon()?)
-            .with_icon_as_template(true)
+            .with_tooltip("Lanius");
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_templated(load_icon()?);
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_icon(load_icon()?);
+        let icon = builder
             .build()
             .map_err(|e| format!("Failed to create tray icon: {e}"))?;
 

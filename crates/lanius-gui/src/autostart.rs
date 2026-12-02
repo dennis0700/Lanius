@@ -16,6 +16,8 @@
 //! - On other platforms, the raw executable path is used directly.
 
 use auto_launch::AutoLaunch;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+use auto_launch::LinuxLaunchMode;
 #[cfg(target_os = "macos")]
 use auto_launch::MacOSLaunchMode;
 #[cfg(target_os = "windows")]
@@ -96,7 +98,12 @@ pub fn apply(enabled: bool) -> Result<(), String> {
         &[] as &[&str],
     );
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let auto = AutoLaunch::new(APP_NAME, &app_str, &[] as &[&str]);
+    let auto = AutoLaunch::new(
+        APP_NAME,
+        &app_str,
+        LinuxLaunchMode::XdgAutostart,
+        &[] as &[&str],
+    );
 
     // Skip when the OS already matches: on macOS, deleting a login item that
     // doesn't exist fails (AppleScript -1728), and enabling twice would add

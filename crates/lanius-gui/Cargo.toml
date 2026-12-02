@@ -4,14 +4,14 @@ version = "0.1.19"
 description = "Lanius Desktop App (Slint UI)"
 license = "AGPL-3.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 
 [[bin]]
 name = "lanius-desktop"
 path = "src/main.rs"
 
 [build-dependencies]
-slint-build = "1.18"
+slint-build = "1.19"
 # Embeds `assets/icon.ico` + version info into `lanius-desktop.exe`; only
 # invoked when the build *target* is Windows (see build.rs), so it's inert
 # for macOS/Linux builds.
@@ -20,7 +20,7 @@ winresource = { version = "=0.1.31", default-features = false }
 [dependencies]
 lanius-core = { path = "../lanius-core" }
 
-slint = { version = "1.18", features = ["backend-winit", "renderer-femtovg"] }
+slint = { version = "1.19", features = ["backend-winit", "renderer-femtovg"] }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,21 +33,21 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 auto-launch = "0.6.0"
 
-arboard = "3.4"
-rfd = "0.17.2"
-tray-icon = "0.24.2"
+arboard = "3.7"
+rfd = "0.18.0"
+tray-icon = "0.27.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 semver = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-i-slint-backend-testing = "1.18"
+i-slint-backend-testing = "1.19"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.180"
+libc = "0.2.191"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6.4"
+objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSRunningApplication", "NSResponder"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSThread"] }
 
@@ -56,7 +56,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 # can't be created (RDP sessions, some VMs, old GPU drivers). Slint still
 # prefers FemtoVG and only falls back when it fails. Windows-only so the
 # macOS build is unchanged.
-slint = { version = "1.18", features = ["renderer-software"] }
+slint = { version = "1.19", features = ["renderer-software"] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
