@@ -10,9 +10,17 @@
 //! the final answer, plus a [`LoopEvent::WebSearch`] per executed search
 //! that the Anthropic API renders as `server_tool_use` +
 //! `web_search_tool_result` blocks.
+//!
+//! When a round also calls client tools, the loop has to end so the client
+//! can run them. The searches from that round still run, and
+//! [`PendingSearches`] keeps their calls and results until the client sends
+//! back its tool results; the follow-up request then gets them restored
+//! next to the client's tool calls (see [`PendingSearches::restore`]).
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
@@ -21,6 +29,7 @@ use serde_json::{Map, Value, json};
 
 use crate::auth::AuthManager;
 use crate::config::Config;
+use crate::convert::{check_payload_size, trim_payload_to_limit};
 use crate::error::{GatewayError, Result};
 use crate::upstream::{
     KiroEvent, KiroEventType, KiroHttpClient, StreamResult, ToolCall, WebSearchCall,
@@ -53,6 +62,9 @@ pub(crate) struct SearchLoop {
     /// Search budget for the request; `None` disables interception, so
     /// every tool call reaches the client unchanged.
     pub(crate) max_searches: Option<usize>,
+    /// Where searches that ran alongside client tool calls wait for the
+    /// client's follow-up request.
+    pub(crate) pending: PendingSearches,
 }
 
 /// A search executed in one round, with the input the model sent.
@@ -67,9 +79,10 @@ impl SearchLoop {
     ///
     /// A round ending with only `web_search` calls is continued; a round
     /// that also calls client tools ends the loop and those client tool
-    /// calls are forwarded (the `web_search` calls in it are dropped, since
-    /// the client cannot answer them). Once the budget is spent the model
-    /// gets `max_uses_exceeded` results, and one round later the loop stops.
+    /// calls are forwarded. The `web_search` calls in such a round still
+    /// run, and are parked in [`PendingSearches`] for the client's
+    /// follow-up request. Once the budget is spent the model gets
+    /// `max_uses_exceeded` results, and one round later the loop stops.
     pub(crate) fn events(
         self,
         first: ByteStream,
@@ -108,11 +121,43 @@ impl SearchLoop {
                     yield LoopEvent::Kiro(event);
                 }
 
-                let (searches, others): (Vec<_>, Vec<_>) = calls
+                let (searches, mut others): (Vec<_>, Vec<_>) = calls
                     .into_iter()
                     .partition(|call| call.name == WEB_SEARCH_TOOL_NAME);
                 if searches.is_empty() || !others.is_empty() || rounds > max {
-                    if !searches.is_empty() {
+                    if !searches.is_empty() && !others.is_empty() {
+                        match KiroHttpClient::new(this.auth.clone(), &this.config) {
+                            Ok(client) => {
+                                let mut executed = Vec::with_capacity(searches.len());
+                                for call in searches {
+                                    let search = run_search(&client, call, &mut used, max).await;
+                                    yield LoopEvent::WebSearch(search.call.clone());
+                                    executed.push(search);
+                                }
+                                // The client must echo these ids back with its
+                                // tool results, so make sure each call has one.
+                                for call in &mut others {
+                                    if call.id.as_deref().is_none_or(str::is_empty) {
+                                        call.id = Some(generate_tool_call_id());
+                                    }
+                                }
+                                let client_ids: Vec<String> =
+                                    others.iter().filter_map(|call| call.id.clone()).collect();
+                                tracing::debug!(
+                                    searches = executed.len(),
+                                    client_calls = client_ids.len(),
+                                    "ran web_search calls made alongside client tool calls; \
+                                     holding their results for the follow-up request"
+                                );
+                                this.pending.save(client_ids, &executed);
+                            }
+                            Err(error) => tracing::warn!(
+                                dropped = searches.len(),
+                                %error,
+                                "dropping web_search calls made alongside client tool calls"
+                            ),
+                        }
+                    } else if !searches.is_empty() {
                         tracing::warn!(
                             dropped = searches.len(),
                             rounds,
@@ -454,12 +499,7 @@ fn continuation_payload(
         }
     }
 
-    let tool_uses: Vec<Value> = searches
-        .iter()
-        .map(|search| {
-            json!({"toolUseId": search.call.tool_use_id, "name": WEB_SEARCH_TOOL_NAME, "input": search.input})
-        })
-        .collect();
+    let tool_uses: Vec<Value> = searches.iter().map(tool_use).collect();
     let mut assistant = Map::new();
     assistant.insert("content".into(), Value::String(round_text.to_owned()));
     assistant.insert("toolUses".into(), Value::Array(tool_uses));
@@ -531,6 +571,181 @@ fn reorder(map: Map<String, Value>, order: &[&str]) -> Map<String, Value> {
     }
     ordered.extend(entries);
     ordered
+}
+
+/// Kiro `toolUses` entry for one search.
+fn tool_use(search: &ExecutedSearch) -> Value {
+    json!({"toolUseId": search.call.tool_use_id, "name": WEB_SEARCH_TOOL_NAME, "input": search.input})
+}
+
+/// How long searches that ran alongside client tool calls wait for the
+/// client's follow-up request.
+const PENDING_SEARCH_TTL: Duration = Duration::from_secs(30 * 60);
+/// Most client tool call ids [`PendingSearches`] tracks at once.
+const PENDING_SEARCH_CAPACITY: usize = 512;
+
+/// The searches from one round that also called client tools.
+#[derive(Debug)]
+struct PendingRound {
+    tool_uses: Vec<Value>,
+    tool_results: Vec<Value>,
+    saved_at: Instant,
+}
+
+/// Searches the model made in the same round as client tool calls, kept
+/// until the client sends that round back with its tool results.
+///
+/// Clients only return the tool calls they were sent, so without this the
+/// search calls and their results would be missing from the follow-up
+/// request's history. Entries are keyed by the round's client tool call
+/// ids, expire after 30 minutes, and are not consumed on use, so a retried
+/// follow-up request gets them too. Cloning shares the same store.
+#[derive(Debug, Clone, Default)]
+pub struct PendingSearches {
+    rounds: Arc<Mutex<HashMap<String, Arc<PendingRound>>>>,
+}
+
+impl PendingSearches {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<PendingRound>>> {
+        let mut rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
+        rounds.retain(|_, round| round.saved_at.elapsed() <= PENDING_SEARCH_TTL);
+        rounds
+    }
+
+    /// Keeps `searches` for the follow-up request that answers the client
+    /// tool calls `client_ids` from the same round.
+    fn save(&self, client_ids: Vec<String>, searches: &[ExecutedSearch]) {
+        if client_ids.is_empty() || searches.is_empty() {
+            return;
+        }
+        let round = Arc::new(PendingRound {
+            tool_uses: searches.iter().map(tool_use).collect(),
+            tool_results: searches.iter().map(tool_result).collect(),
+            saved_at: Instant::now(),
+        });
+        let mut rounds = self.lock();
+        for id in client_ids {
+            rounds.insert(id, round.clone());
+        }
+        while rounds.len() > PENDING_SEARCH_CAPACITY {
+            let Some(oldest) = rounds
+                .iter()
+                .min_by_key(|(_, round)| round.saved_at)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            rounds.remove(&oldest);
+        }
+    }
+
+    /// Restores pending searches into a Kiro payload: each assistant turn
+    /// whose `toolUses` include a saved round's client tool calls gets the
+    /// round's search calls appended, and the user turn after it, which
+    /// must carry the client's tool results, gets the search results.
+    /// Nothing is restored when the request does not offer `web_search`.
+    /// Re-trims the payload if the restored results push it over the size
+    /// limit.
+    pub(crate) fn restore(&self, payload: &mut Value, config: &Config) {
+        let plan = {
+            let rounds = self.lock();
+            if rounds.is_empty() || !offers_web_search(payload) {
+                return;
+            }
+            let Some(history) = payload
+                .pointer("/conversationState/history")
+                .and_then(Value::as_array)
+            else {
+                return;
+            };
+            let mut plan: Vec<(usize, Arc<PendingRound>)> = Vec::new();
+            for (index, entry) in history.iter().enumerate() {
+                let ids = tool_use_ids(entry.pointer("/assistantResponseMessage/toolUses"));
+                for id in &ids {
+                    let Some(round) = rounds.get(id) else {
+                        continue;
+                    };
+                    let already_present = round
+                        .tool_uses
+                        .iter()
+                        .filter_map(|tool_use| tool_use["toolUseId"].as_str())
+                        .any(|id| ids.iter().any(|existing| existing == id));
+                    let planned = plan
+                        .iter()
+                        .any(|(at, planned)| *at == index && Arc::ptr_eq(planned, round));
+                    if !already_present && !planned {
+                        plan.push((index, round.clone()));
+                    }
+                }
+            }
+            plan
+        };
+        let history_len = payload
+            .pointer("/conversationState/history")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let mut restored = 0;
+        for (index, round) in plan {
+            let next = if index + 1 < history_len {
+                format!("/conversationState/history/{}/userInputMessage", index + 1)
+            } else {
+                "/conversationState/currentMessage/userInputMessage".to_owned()
+            };
+            let Some(results) = payload
+                .pointer_mut(&format!("{next}/userInputMessageContext/toolResults"))
+                .and_then(Value::as_array_mut)
+                .filter(|results| !results.is_empty())
+            else {
+                continue;
+            };
+            results.extend(round.tool_results.iter().cloned());
+            if let Some(uses) = payload
+                .pointer_mut(&format!(
+                    "/conversationState/history/{index}/assistantResponseMessage/toolUses"
+                ))
+                .and_then(Value::as_array_mut)
+            {
+                uses.extend(round.tool_uses.iter().cloned());
+            }
+            restored += round.tool_uses.len();
+        }
+        if restored == 0 {
+            return;
+        }
+        tracing::debug!(
+            searches = restored,
+            "restored web_search calls made alongside client tool calls"
+        );
+        if config.auto_trim_payload && check_payload_size(payload) > config.kiro_max_payload_bytes {
+            trim_payload_to_limit(payload, config.kiro_max_payload_bytes);
+        }
+    }
+}
+
+/// Whether the payload's current turn offers the `web_search` tool.
+fn offers_web_search(payload: &Value) -> bool {
+    payload
+        .pointer("/conversationState/currentMessage/userInputMessage/userInputMessageContext/tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                tool.pointer("/toolSpecification/name")
+                    .and_then(Value::as_str)
+                    == Some(WEB_SEARCH_TOOL_NAME)
+            })
+        })
+}
+
+/// The `toolUseId`s of a Kiro `toolUses` array.
+fn tool_use_ids(tool_uses: Option<&Value>) -> Vec<String> {
+    tool_uses
+        .and_then(Value::as_array)
+        .map(|uses| {
+            uses.iter()
+                .filter_map(|tool_use| tool_use["toolUseId"].as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Kiro `toolResults` entry for one search: the result document as JSON
@@ -686,6 +901,95 @@ mod tests {
         );
     }
 
+    /// A follow-up request after a round with `web_search` + `Read`: the
+    /// client only sent back the `Read` call and its result.
+    fn follow_up_payload() -> Value {
+        json!({
+            "conversationState": {
+                "currentMessage": {"userInputMessage": {
+                    "content": "",
+                    "userInputMessageContext": {
+                        "toolResults": [{"toolUseId": "read_1", "content": [{"text": "file"}], "status": "success"}],
+                        "tools": [{"toolSpecification": {"name": "web_search"}}, {"toolSpecification": {"name": "Read"}}]
+                    }
+                }},
+                "history": [
+                    {"userInputMessage": {"content": "look it up and read the file"}},
+                    {"assistantResponseMessage": {"content": "", "toolUses": [
+                        {"toolUseId": "read_1", "name": "Read", "input": {}}
+                    ]}}
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn pending_searches_are_restored_next_to_client_tool_calls() {
+        let pending = PendingSearches::default();
+        pending.save(
+            vec!["read_1".into()],
+            &[search(Err(WebSearchError {
+                code: "unavailable",
+                message: "boom".into(),
+            }))],
+        );
+        let mut payload = follow_up_payload();
+        let config = Config::default();
+        pending.restore(&mut payload, &config);
+        let uses =
+            &payload["conversationState"]["history"][1]["assistantResponseMessage"]["toolUses"];
+        assert_eq!(uses.as_array().map(Vec::len), Some(2));
+        assert_eq!(uses[1]["toolUseId"], "tooluse_1");
+        assert_eq!(uses[1]["name"], "web_search");
+        let results = &payload["conversationState"]["currentMessage"]["userInputMessage"]["userInputMessageContext"]
+            ["toolResults"];
+        assert_eq!(results.as_array().map(Vec::len), Some(2));
+        assert_eq!(results[1]["toolUseId"], "tooluse_1");
+        assert_eq!(results[1]["status"], "error");
+
+        // A retried follow-up gets the searches too, but never twice.
+        pending.restore(&mut payload, &config);
+        let uses =
+            &payload["conversationState"]["history"][1]["assistantResponseMessage"]["toolUses"];
+        assert_eq!(uses.as_array().map(Vec::len), Some(2));
+        let mut retry = follow_up_payload();
+        pending.restore(&mut retry, &config);
+        assert_eq!(retry, payload);
+    }
+
+    #[test]
+    fn pending_searches_need_the_web_search_tool_and_matching_results() {
+        let pending = PendingSearches::default();
+        pending.save(
+            vec!["read_1".into()],
+            &[search(Ok(WebSearchResponse::default()))],
+        );
+        let config = Config::default();
+
+        let mut without_tool = follow_up_payload();
+        without_tool["conversationState"]["currentMessage"]["userInputMessage"]["userInputMessageContext"]
+            ["tools"] = json!([{"toolSpecification": {"name": "Read"}}]);
+        let before = without_tool.clone();
+        pending.restore(&mut without_tool, &config);
+        assert_eq!(without_tool, before);
+
+        let mut without_results = follow_up_payload();
+        without_results["conversationState"]["currentMessage"]["userInputMessage"]
+            ["userInputMessageContext"]
+            .as_object_mut()
+            .map(|context| context.remove("toolResults"));
+        let before = without_results.clone();
+        pending.restore(&mut without_results, &config);
+        assert_eq!(without_results, before);
+
+        let mut other = follow_up_payload();
+        other["conversationState"]["history"][1]["assistantResponseMessage"]["toolUses"][0]["toolUseId"] =
+            json!("read_2");
+        let before = other.clone();
+        pending.restore(&mut other, &config);
+        assert_eq!(other, before);
+    }
+
     #[test]
     fn failed_search_becomes_error_tool_result() {
         let failed = search(Err(WebSearchError {
@@ -714,6 +1018,7 @@ mod tests {
             auth,
             config,
             max_searches: None,
+            pending: PendingSearches::default(),
         };
         let (result, searches) = collect(search.events(first, payload()))
             .await

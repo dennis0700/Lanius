@@ -70,3 +70,4 @@ pub use openai::{
     ReasoningEffort, ResponsesInput, ResponsesReasoning, ResponsesRequest, ResponsesTool, Tool,
     ToolFunction, collect_openai_response, encode_openai_sse, router as openai_router,
 };
+pub use search_loop::PendingSearches;

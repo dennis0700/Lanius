@@ -36,8 +36,8 @@ use super::sse::{OpenAiFormatContext, encode_openai_sse, response_value_from_res
 use crate::api::DEFAULT_PING_INTERVAL;
 use crate::api::ErrorDetail;
 use crate::api::search_loop::{
-    ByteStream, DEFAULT_MAX_SEARCHES, SearchLoop, WEB_SEARCH_TOOL_NAME, collect, open_chat_stream,
-    text_events,
+    ByteStream, DEFAULT_MAX_SEARCHES, PendingSearches, SearchLoop, WEB_SEARCH_TOOL_NAME, collect,
+    open_chat_stream, text_events,
 };
 use crate::auth::AuthManager;
 use crate::compat::ToolNameAliases;
@@ -70,6 +70,9 @@ pub struct OpenAiState {
     pub model_resolver: ModelResolver,
     /// Recovery records for upstream tool-call/content truncation.
     pub truncation_store: TruncationStore,
+    /// Searches made alongside client tool calls, awaiting the follow-up
+    /// request.
+    pub pending_searches: PendingSearches,
 }
 
 impl OpenAiState {
@@ -96,6 +99,7 @@ impl OpenAiState {
             model_cache: cache,
             auth_manager,
             truncation_store: TruncationStore::default(),
+            pending_searches: PendingSearches::default(),
             config,
         }
     }
@@ -254,6 +258,7 @@ async fn chat_completions(
         auth: active_auth,
         config: state.config.clone(),
         max_searches: server_search.then_some(DEFAULT_MAX_SEARCHES),
+        pending: state.pending_searches.clone(),
     };
     let events = search.events(prepared.source, prepared.payload);
     if request.stream {
@@ -298,7 +303,7 @@ async fn prepare_openai_request(
         .await
         .or_else(|| state.config.profile_arn.clone());
     let mut tool_name_aliases = ToolNameAliases::default();
-    let payload = build_kiro_payload(
+    let mut payload = build_kiro_payload(
         request,
         conversation_id,
         profile_arn.as_deref(),
@@ -307,6 +312,7 @@ async fn prepare_openai_request(
         &mut tool_name_aliases,
     )?
     .payload;
+    state.pending_searches.restore(&mut payload, &state.config);
     let source = open_chat_stream(auth.clone(), &state.config, &payload).await?;
     Ok(PreparedOpenAiRequest {
         source,
@@ -727,6 +733,7 @@ mod tests {
             model_cache: Arc::new(cache.clone()),
             model_resolver: ModelResolver::from_config(cache, &config),
             truncation_store: TruncationStore::default(),
+            pending_searches: PendingSearches::default(),
             config: Arc::new(config),
         };
         let ids = state.model_resolver.get_available_models();

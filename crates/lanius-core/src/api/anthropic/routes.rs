@@ -38,7 +38,9 @@ use super::web_search::{
     strip_server_tool,
 };
 use crate::api::ErrorDetail;
-use crate::api::search_loop::{ByteStream, LoopEvent, SearchLoop, collect, open_chat_stream};
+use crate::api::search_loop::{
+    ByteStream, LoopEvent, PendingSearches, SearchLoop, collect, open_chat_stream,
+};
 use crate::auth::AuthManager;
 use crate::compat::ToolNameAliases;
 use crate::config::Config;
@@ -65,6 +67,9 @@ pub struct AnthropicState {
     pub model_cache: Arc<ModelInfoCache>,
     /// Recovery records for upstream tool-call/content truncation.
     pub truncation_store: TruncationStore,
+    /// Searches made alongside client tool calls, awaiting the follow-up
+    /// request.
+    pub pending_searches: PendingSearches,
 }
 
 /// Builds the axum [`Router`] exposing the Anthropic-compatible endpoints
@@ -166,6 +171,7 @@ async fn messages(
         auth: active_auth,
         config: state.config.clone(),
         max_searches,
+        pending: state.pending_searches.clone(),
     };
     if request.stream {
         stream_response(
@@ -357,7 +363,7 @@ async fn prepare_request(
         .await
         .or_else(|| state.config.profile_arn.clone());
     let mut tool_name_aliases = ToolNameAliases::default();
-    let payload = anthropic_to_kiro(
+    let mut payload = anthropic_to_kiro(
         request,
         conversation_id,
         profile.as_deref(),
@@ -366,6 +372,7 @@ async fn prepare_request(
         &mut tool_name_aliases,
     )?
     .payload;
+    state.pending_searches.restore(&mut payload, &state.config);
     let source = open_chat_stream(auth.clone(), &state.config, &payload).await?;
     Ok(PreparedRequest {
         source,
@@ -872,6 +879,7 @@ mod tests {
             model_cache: Arc::new(ModelInfoCache::default()),
             config,
             truncation_store: TruncationStore::default(),
+            pending_searches: PendingSearches::default(),
         }
     }
     fn headers(key: &str, version: bool) -> HeaderMap {
@@ -957,6 +965,7 @@ mod tests {
             auth: state.auth_manager.clone(),
             config: state.config.clone(),
             max_searches: None,
+            pending: PendingSearches::default(),
         };
         let token_input = RequestTokenInput {
             messages: vec![],

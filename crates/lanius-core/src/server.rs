@@ -36,6 +36,7 @@ use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 use tower_http::timeout::{RequestBodyDeadlineLayer, RequestBodyTimeoutLayer};
 use tower_http::trace::TraceLayer;
 
+use crate::api::PendingSearches;
 use crate::api::{AnthropicState, ErrorDetail, OpenAiState, anthropic_router, openai_router};
 use crate::auth::AuthManager;
 use crate::compat::{self, CompatibilityPipeline};
@@ -63,6 +64,9 @@ pub struct AppState {
     pub model_resolver: Arc<ModelResolver>,
     /// Recovery records for upstream tool-call/content truncation.
     pub truncation_store: Arc<TruncationStore>,
+    /// Searches made alongside client tool calls, awaiting the follow-up
+    /// request (shared by the OpenAI and Anthropic routes).
+    pub pending_searches: PendingSearches,
     /// Per-client compatibility hooks (tool-name aliasing, model-id
     /// rewriting, etc.).
     pub compat: Arc<CompatibilityPipeline>,
@@ -119,6 +123,7 @@ impl AppState {
             model_cache,
             model_resolver,
             truncation_store: Arc::new(TruncationStore::default()),
+            pending_searches: PendingSearches::default(),
         })
     }
 
@@ -130,6 +135,7 @@ impl AppState {
             model_cache: self.model_cache.clone(),
             model_resolver: (*self.model_resolver).clone(),
             truncation_store: (*self.truncation_store).clone(),
+            pending_searches: self.pending_searches.clone(),
         }
     }
 
@@ -140,6 +146,7 @@ impl AppState {
             auth_manager: self.auth_manager.clone(),
             model_cache: self.model_cache.clone(),
             truncation_store: (*self.truncation_store).clone(),
+            pending_searches: self.pending_searches.clone(),
         }
     }
 }
@@ -998,6 +1005,7 @@ mod tests {
             model_cache,
             model_resolver,
             truncation_store: Arc::new(TruncationStore::default()),
+            pending_searches: PendingSearches::default(),
         })
     }
 

@@ -124,6 +124,7 @@ pub(crate) async fn create_response(
         auth: active_auth,
         config: state.config.clone(),
         max_searches: server_search.then_some(DEFAULT_MAX_SEARCHES),
+        pending: state.pending_searches.clone(),
     };
     let events = search.events(prepared.source, prepared.payload);
     if request.stream {
@@ -156,7 +157,7 @@ async fn prepare_request(
         .await
         .or_else(|| state.config.profile_arn.clone());
     let mut tool_name_aliases = ToolNameAliases::default();
-    let payload = responses_to_kiro(
+    let mut payload = responses_to_kiro(
         request,
         conversation_id,
         profile_arn.as_deref(),
@@ -165,6 +166,7 @@ async fn prepare_request(
         &mut tool_name_aliases,
     )?
     .payload;
+    state.pending_searches.restore(&mut payload, &state.config);
     let source = open_chat_stream(auth.clone(), &state.config, &payload).await?;
     Ok(PreparedRequest {
         source,
