@@ -268,6 +268,11 @@ pub struct Config {
     /// Model ids that remain resolvable but are hidden from the advertised
     /// `/v1/models` list.
     pub hidden_from_list: Vec<String>,
+    /// Model-name patterns (exact names or `*` globs) that are left out of
+    /// `/v1/models` and rejected on requests (see
+    /// [`crate::model::ModelFilter`]). Read from `EXCLUDED_MODELS`.
+    #[serde(default)]
+    pub excluded_models: Vec<String>,
 }
 
 impl Default for Config {
@@ -299,6 +304,7 @@ impl Default for Config {
             debug_dir: PathBuf::from("debug_logs"),
             model_aliases: default_model_aliases(),
             hidden_from_list: default_hidden_from_list(),
+            excluded_models: Vec::new(),
         }
     }
 }
@@ -369,6 +375,9 @@ impl Config {
 
             model_aliases: d.model_aliases,
             hidden_from_list: d.hidden_from_list,
+            excluded_models: env_string("EXCLUDED_MODELS")
+                .map(|raw| parse_list(&raw))
+                .unwrap_or(d.excluded_models),
         }
     }
 
@@ -589,6 +598,22 @@ fn env_bool(key: &str, default: bool) -> bool {
     }
 }
 
+// Splits a comma-separated list, trimming entries and dropping empty and
+// duplicate ones while keeping the configured order.
+fn parse_list(raw: &str) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    for item in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+    {
+        if !items.iter().any(|existing| existing == item) {
+            items.push(item.to_string());
+        }
+    }
+    items
+}
+
 // Expands a leading "~" or "~/" to the user's home directory, matching shell
 // tilde-expansion behavior for path-valued environment variables.
 fn expand_tilde(raw: String) -> PathBuf {
@@ -746,6 +771,16 @@ mod tests {
             };
             assert!(cfg.validate().is_ok(), "{ok} should be accepted");
         }
+    }
+
+    #[test]
+    fn excluded_model_lists_are_trimmed_and_deduplicated() {
+        assert_eq!(
+            parse_list(" qwen3-*, ,glm-5,qwen3-* ,"),
+            vec!["qwen3-*".to_string(), "glm-5".to_string()]
+        );
+        assert!(parse_list(" , ").is_empty());
+        assert!(Config::default().excluded_models.is_empty());
     }
 
     #[test]

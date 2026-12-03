@@ -443,6 +443,17 @@ fn wire_callbacks(ui: &MainWindow, controller: &Arc<Controller>, handle: &tokio:
     ui.on_copy_text(|text| copy_to_clipboard(text.as_str()));
 
     {
+        let controller = Arc::clone(controller);
+        let handle = handle.clone();
+        ui.on_set_model_enabled(move |id, enabled| {
+            let controller = Arc::clone(&controller);
+            handle.spawn(async move {
+                controller.set_model_enabled(id.to_string(), enabled).await;
+            });
+        });
+    }
+
+    {
         let weak = ui.as_weak();
         let reset_timer = Timer::default();
         // Copying the proxy API key also flips a "copied!" flag for 2

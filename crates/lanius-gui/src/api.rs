@@ -70,6 +70,9 @@ pub struct ModelInfo {
     /// Whether the gateway reports native thinking support for the model
     /// (the `supports_thinking` extension field of `/v1/models`).
     pub supports_thinking: bool,
+    /// Whether the model is disabled through `excluded_models` (the
+    /// `excluded` extension field, returned with `?include_excluded=true`).
+    pub excluded: bool,
 }
 
 /// Splits a model's raw `description` string (as returned by the gateway)
@@ -93,7 +96,8 @@ fn split_model_description(raw: &str) -> (String, String) {
     }
 }
 
-/// Fetches and parses the gateway's `/v1/models` list into [`ModelInfo`]
+/// Fetches and parses the gateway's `/v1/models` list (including models
+/// disabled through `excluded_models`, flagged as such) into [`ModelInfo`]
 /// rows, filtering out any model id that starts with `"auto"` (case
 /// insensitive) since Lanius's model picker is meant to show only concrete,
 /// selectable models rather than an auto-routing pseudo-model. Returns an
@@ -111,7 +115,9 @@ fn split_model_description(raw: &str) -> (String, String) {
 /// ```
 pub async fn fetch_models(host: &str, port: u16, api_key: &str) -> Result<Vec<ModelInfo>, String> {
     let response = client()
-        .get(format!("http://{host}:{port}/v1/models"))
+        .get(format!(
+            "http://{host}:{port}/v1/models?include_excluded=true"
+        ))
         .bearer_auth(api_key)
         .send()
         .await
@@ -122,8 +128,12 @@ pub async fn fetch_models(host: &str, port: u16, api_key: &str) -> Result<Vec<Mo
     }
 
     let body: Value = response.json().await.map_err(|e| e.to_string())?;
-    Ok(body
-        .get("data")
+    Ok(parse_models(&body))
+}
+
+/// Parses a `/v1/models` body into [`ModelInfo`] rows; see [`fetch_models`].
+fn parse_models(body: &Value) -> Vec<ModelInfo> {
+    body.get("data")
         .and_then(Value::as_array)
         .map(|items| {
             items
@@ -138,20 +148,18 @@ pub async fn fetch_models(host: &str, port: u16, api_key: &str) -> Result<Vec<Mo
                         .and_then(Value::as_str)
                         .map(split_model_description)
                         .unwrap_or_default();
-                    let supports_thinking = item
-                        .get("supports_thinking")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                    let flag = |name: &str| item.get(name).and_then(Value::as_bool) == Some(true);
                     Some(ModelInfo {
                         id: id.to_string(),
                         rate_text,
                         description,
-                        supports_thinking,
+                        supports_thinking: flag("supports_thinking"),
+                        excluded: flag("excluded"),
                     })
                 })
                 .collect()
         })
-        .unwrap_or_default())
+        .unwrap_or_default()
 }
 
 /// Aggregated usage/quota figures for the currently configured account, as
@@ -451,6 +459,25 @@ pub fn app_version() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_list_keeps_flags_and_drops_auto_models() {
+        let body = serde_json::json!({"data": [
+            {"id": "auto-kiro"},
+            {"id": "glm-5", "excluded": true},
+            {"id": "claude-opus-5", "supports_thinking": true, "description": "2.20x credits"},
+        ]});
+        let models = parse_models(&body);
+        let summary: Vec<(&str, bool, bool)> = models
+            .iter()
+            .map(|m| (m.id.as_str(), m.supports_thinking, m.excluded))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("glm-5", false, true), ("claude-opus-5", true, false)]
+        );
+        assert_eq!(models[1].rate_text, "2.20x credits");
+    }
 
     #[test]
     fn model_description_is_split_back_into_rate_and_text() {

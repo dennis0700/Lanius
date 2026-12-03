@@ -246,11 +246,11 @@ fn init_tracing(level: &str) {
 }
 
 /// Prints the startup banner shown when the gateway launches in server mode
-/// (no subcommand given): app name/version, listen address, region, and
-/// debug mode.
+/// (no subcommand given): app name/version, listen address, region, debug
+/// mode, and any `EXCLUDED_MODELS` patterns.
 fn print_banner(config: &Config) {
     println!(
-        "\n{} v{}\n  listening : http://{}:{}\n  region    : {}\n  debug     : {:?}\n",
+        "\n{} v{}\n  listening : http://{}:{}\n  region    : {}\n  debug     : {:?}",
         lanius_core::config::APP_TITLE,
         lanius_core::config::APP_VERSION,
         config.server_host,
@@ -258,6 +258,10 @@ fn print_banner(config: &Config) {
         config.region,
         config.debug_mode,
     );
+    if !config.excluded_models.is_empty() {
+        println!("  excluded  : {}", config.excluded_models.join(", "));
+    }
+    println!();
 }
 
 #[cfg(test)]

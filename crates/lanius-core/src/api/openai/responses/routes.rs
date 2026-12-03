@@ -61,6 +61,9 @@ pub(crate) async fn create_response(
         return validation_error("input must not be empty");
     }
 
+    if let Err(error) = state.model_resolver.ensure_allowed(&request.model) {
+        return responses_error_response(error);
+    }
     let original_model = request.model.clone();
     let flattened = flatten_responses_tools(&mut request);
     let echo = echo_fields(&request);

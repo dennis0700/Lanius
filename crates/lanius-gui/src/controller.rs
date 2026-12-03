@@ -1105,6 +1105,7 @@ impl Controller {
                         rate_text: SharedString::from(model.rate_text),
                         description: SharedString::from(model.description),
                         supports_thinking: model.supports_thinking,
+                        excluded: model.excluded,
                     })
                     .collect();
                 self.with_ui(move |ui| {
@@ -1117,6 +1118,38 @@ impl Controller {
                 self.with_ui(|ui| ui.set_models_loading(false));
             }
         }
+    }
+
+    /// Enables or disables a model from the models page: updates
+    /// `excluded_models`, applies it to the running gateway immediately (no
+    /// restart needed), persists the config and refreshes the model list.
+    /// The change is kept in memory but not written to disk if the existing
+    /// config file could not be read, matching
+    /// [`set_language`](Self::set_language).
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// controller.set_model_enabled("glm-5".into(), false).await;
+    /// ```
+    pub async fn set_model_enabled(&self, model_id: String, enabled: bool) {
+        let (config, writable) = {
+            let mut state = self.state.lock().await;
+            state.config.set_model_enabled(&model_id, enabled);
+            (state.config.clone(), state.config_writable)
+        };
+        self.server
+            .lock()
+            .await
+            .set_excluded_models(&config.excluded_models);
+        if writable {
+            if let Err(e) = config::save_config(&config).await {
+                tracing::warn!("failed to persist excluded models: {e}");
+            }
+        } else {
+            tracing::warn!("excluded models not persisted: existing config could not be read");
+        }
+        self.refresh_models().await;
     }
 
     /// Runs at application shutdown (after the Slint event loop exits):

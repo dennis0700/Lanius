@@ -114,6 +114,7 @@ pub fn apply(tr: &Tr, lookup: impl Fn(&str) -> SharedString) {
     tr.set_usage_overage_off(lookup("usageOverageOff"));
     tr.set_supports_thinking(lookup("supportsThinking"));
     tr.set_supported_models(lookup("supportedModels"));
+    tr.set_model_enabled(lookup("modelEnabled"));
     tr.set_auto_check_updates(lookup("autoCheckUpdates"));
     tr.set_auto_check_updates_desc(lookup("autoCheckUpdatesDesc"));
     tr.set_log_level(lookup("logLevel"));

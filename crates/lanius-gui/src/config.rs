@@ -114,6 +114,12 @@ pub struct AppConfig {
     /// disabling checks.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+
+    /// Model ids (or `*` patterns, if edited by hand) the embedded gateway
+    /// leaves out of `/v1/models` and rejects; see
+    /// `lanius_core::model::ModelFilter`. Toggled from the models page.
+    #[serde(default)]
+    pub excluded_models: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -143,11 +149,43 @@ impl Default for AppConfig {
             client_id: None,
             language: None,
             auto_check_updates: true,
+            excluded_models: Vec::new(),
         }
     }
 }
 
 impl AppConfig {
+    /// Enables or disables `model_id` in [`AppConfig::excluded_models`].
+    /// Disabling appends the id; enabling removes every non-wildcard entry
+    /// naming the same model (spellings such as `claude-sonnet-4-6` and
+    /// `claude-sonnet-4.6` count as the same). Wildcard entries are left
+    /// alone, so a model they match stays excluded.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let mut config = crate::config::AppConfig::default();
+    /// config.set_model_enabled("glm-5", false);
+    /// assert_eq!(config.excluded_models, vec!["glm-5".to_string()]);
+    /// config.set_model_enabled("glm-5", true);
+    /// assert!(config.excluded_models.is_empty());
+    /// ```
+    pub fn set_model_enabled(&mut self, model_id: &str, enabled: bool) {
+        let model_id = model_id.trim();
+        if model_id.is_empty() {
+            return;
+        }
+        let names_model = |entry: &String| {
+            !entry.contains('*')
+                && lanius_core::model::ModelFilter::new([entry.as_str()]).is_excluded(model_id)
+        };
+        if enabled {
+            self.excluded_models.retain(|entry| !names_model(entry));
+        } else if !self.excluded_models.iter().any(names_model) {
+            self.excluded_models.push(model_id.to_string());
+        }
+    }
+
     /// Reports whether a usable credential is configured for the currently
     /// selected [`AuthMethod`] — i.e. whether starting the gateway is
     /// expected to succeed from a credentials standpoint. Only the field
@@ -681,6 +719,30 @@ mod tests {
         assert_eq!(cfg.server_port, 8123);
         assert_eq!(cfg.language, None);
         assert_eq!(cfg.kiro_api_key, None);
+        assert!(cfg.excluded_models.is_empty());
+    }
+
+    #[test]
+    fn toggling_models_edits_the_exclusion_list() {
+        let mut cfg = AppConfig::default();
+        cfg.set_model_enabled("glm-5", false);
+        cfg.set_model_enabled("glm-5", false);
+        cfg.set_model_enabled("claude-sonnet-4.6", false);
+        assert_eq!(cfg.excluded_models, vec!["glm-5", "claude-sonnet-4.6"]);
+
+        cfg.excluded_models.push("claude-sonnet-4-6".into());
+        cfg.excluded_models.push("qwen3-*".into());
+        cfg.set_model_enabled("claude-sonnet-4.6", true);
+        assert_eq!(
+            cfg.excluded_models,
+            vec!["glm-5", "qwen3-*"],
+            "every spelling is removed, wildcards are kept"
+        );
+
+        cfg.set_model_enabled("qwen3-coder-next", true);
+        assert_eq!(cfg.excluded_models, vec!["glm-5", "qwen3-*"]);
+        cfg.set_model_enabled("  ", false);
+        assert_eq!(cfg.excluded_models.len(), 2);
     }
 
     #[tokio::test]

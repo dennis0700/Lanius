@@ -66,6 +66,14 @@ Lanius 完全通过环境变量进行配置（如果工作目录中存在 `.env`
 | `DEBUG_MODE` | `off` | `off` \| `errors` \| `all`：额外的内部调试日志/转储。不区分大小写；无法识别的值回退为 `off`。 |
 | `DEBUG_DIR` | `debug_logs` | 启用 `DEBUG_MODE` 时调试转储的写入目录。 |
 
+## 排除模型
+
+| 变量 | 默认值 | 作用 |
+|---|---|---|
+| `EXCLUDED_MODELS` | 未设置 | 逗号分隔的模型名或 `*` 通配模式，用来关闭这些模型，例如 `EXCLUDED_MODELS="qwen3-*,glm-5,claude-opus-4.5"`。被排除的模型不会出现在 `GET /v1/models` 和 `lanius models` 中，在 `/v1/chat/completions`、`/v1/responses` 和 `/v1/messages` 上请求它们会得到 `400`。匹配不区分大小写，并且基于规范化后的名称，所以 `claude-sonnet-4-6`、`claude-sonnet-4.6` 和 `claude-sonnet-4-6-20260101` 视为同一个模型。别名本身的名称或其目标匹配时，该别名也会被排除。 |
+
+示例：`EXCLUDED_MODELS="gpt-*,deepseek-3.2" lanius`。匹配规则参见 [model-catalog.md](model-catalog.md#排除模型)。
+
 ## 模型别名与隐藏
 
 `model_aliases` 和 `hidden_from_list` 目前不是环境变量，它们分别由 `config::default_model_aliases()`（`auto-kiro` -> `auto`）和 `config::default_hidden_from_list()`（`["auto"]`）填充。它们的用法参见 [model-catalog.md](model-catalog.md)。

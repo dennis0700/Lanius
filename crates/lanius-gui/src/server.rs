@@ -222,6 +222,22 @@ impl ServerManager {
         }
     }
 
+    /// Replaces the running gateway's excluded-model patterns in place, so
+    /// a model toggled on the models page takes effect without a restart.
+    /// A no-op while stopped: the next start reads them from the config.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let manager = crate::server::ServerManager::new(crate::log_capture::LogBuffer::new());
+    /// manager.set_excluded_models(&["glm-5".to_string()]);
+    /// ```
+    pub fn set_excluded_models(&self, patterns: &[String]) {
+        if let Some(handle) = &self.handle {
+            handle.model_filter().set(patterns);
+        }
+    }
+
     /// Returns the last known [`ServerStatus`].
     ///
     /// # Examples
@@ -267,6 +283,7 @@ fn build_gateway_config(app: &AppConfig) -> Result<lanius_core::Config, String> 
         truncation_recovery: app.truncation_recovery,
         log_level: app.log_level.to_uppercase(),
         debug_mode: parse_debug_mode(&app.debug_mode),
+        excluded_models: app.excluded_models.clone(),
         ..lanius_core::Config::default()
     };
 
@@ -367,11 +384,20 @@ mod tests {
         );
         assert_eq!(cfg.debug_mode, lanius_core::config::DebugMode::All);
         assert_eq!(cfg.log_level, "DEBUG");
+        assert!(cfg.excluded_models.is_empty());
         assert_eq!(
             cfg.api_host(),
             "https://runtime.eu-central-1.kiro.dev",
             "region must flow through to the upstream host"
         );
+    }
+
+    #[test]
+    fn excluded_models_flow_through_to_the_gateway() {
+        let mut app = base_config();
+        app.excluded_models = vec!["glm-5".to_string(), "qwen3-*".to_string()];
+        let cfg = build_gateway_config(&app).expect("mapping should succeed");
+        assert_eq!(cfg.excluded_models, vec!["glm-5", "qwen3-*"]);
     }
 
     #[test]

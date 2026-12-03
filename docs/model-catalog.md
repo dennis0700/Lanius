@@ -83,6 +83,28 @@ clients are meant to use. `get_available_model_details` enriches this with
 each model's cached `description`/`rateMultiplier` (`None` for alias-only
 entries with no matching cache row) and `supports_thinking`.
 
+## Excluded models
+
+`ModelFilter` (`model/filter.rs`) holds the `EXCLUDED_MODELS` patterns.
+Unlike `hidden_from_list`, which only hides a model from the listing, an
+excluded model is also refused: every request handler calls
+`ModelResolver::ensure_allowed` on the requested model before doing
+anything else and returns `400` with `model '<name>' is disabled on this
+gateway`.
+
+- A pattern is an exact name or a glob where `*` matches any run of
+  characters. Both the pattern and the model name go through
+  `normalize_model_name`, are lower-cased, and have dots replaced with
+  dashes, so `claude-sonnet-4-*` matches `claude-sonnet-4.6`.
+- `get_available_models` drops excluded ids after adding aliases. An alias
+  is dropped when its own name or its target matches.
+- `GET /v1/models?include_excluded=true` (a Lanius extension) also lists
+  excluded models with `"excluded": true`; the desktop app uses it to show
+  a switch for every model.
+- `ModelFilter` clones share their pattern list. `GatewayHandle::model_filter`
+  exposes the running server's filter, so embedders (the desktop app) can
+  change it without a restart.
+
 ## Native reasoning/thinking (`model::reasoning`)
 
 Kiro's `ListAvailableModels` response describes, per model, which extra

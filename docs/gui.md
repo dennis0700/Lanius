@@ -133,6 +133,15 @@ build requirements.
 sidebar, common widgets); `ui/generated/tr.slint` is the generated
 translation table consumed alongside `tr_generated.rs`.
 
+Each row on the models page has an enable switch. Turning a model off adds
+its id to `AppConfig::excluded_models` (saved in `config.json`), which
+`build_gateway_config` passes to the gateway as `Config::excluded_models`.
+`Controller::set_model_enabled` also applies the change to the running
+gateway through `GatewayHandle::model_filter`, so no restart is needed.
+The page fetches `/v1/models?include_excluded=true` so excluded models stay
+visible and can be turned back on. Hand-written `*` patterns in
+`excluded_models` keep working; the switch only adds and removes exact ids.
+
 ## i18n
 
 `i18n.rs`/`tr_generated.rs` supply translated strings pushed both to the

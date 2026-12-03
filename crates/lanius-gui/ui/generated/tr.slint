@@ -23,7 +23,7 @@ export global Tr {
     in-out property <string> configuration_error: "Configuration Error";
     in-out property <string> dashboard_desc: "Manage your connection status here.";
     in-out property <string> logs_desc: "Real-time server activity streaming.";
-    in-out property <string> models_desc: "Models available through this service.";
+    in-out property <string> models_desc: "Models available through this service. Turn a model off to hide it from clients and reject requests for it.";
     in-out property <string> gateway_status: "STATUS";
     in-out property <string> offline: "Offline";
     in-out property <string> online: "ONLINE";
@@ -73,6 +73,7 @@ export global Tr {
     in-out property <string> usage_overage_off: "Disabled";
     in-out property <string> supports_thinking: "Supports Thinking";
     in-out property <string> supported_models: "Supported Models";
+    in-out property <string> model_enabled: "Enabled";
     in-out property <string> auto_check_updates: "Check for Updates Automatically";
     in-out property <string> auto_check_updates_desc: "Periodically check GitHub for a newer version";
     in-out property <string> log_level: "Log Level";

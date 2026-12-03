@@ -80,6 +80,7 @@ export component MainWindow inherits Window {
     callback clear-logs();
     callback export-logs();
     callback copy-text(string);
+    callback set-model-enabled(string, bool);
     callback copy-code();
     callback example-changed(int, int);
 
@@ -327,6 +328,9 @@ export component MainWindow inherits Window {
                                 loading: root.models-loading;
                                 copy-model(id) => {
                                     root.copy-text(id);
+                                }
+                                set-model-enabled(id, enabled) => {
+                                    root.set-model-enabled(id, enabled);
                                 }
                             }
                         }

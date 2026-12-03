@@ -42,6 +42,10 @@ pub struct OpenAIModel {
     /// (surfaced as `reasoning_content` / Anthropic `thinking` blocks).
     #[serde(default)]
     pub supports_thinking: bool,
+    /// Lanius extension: whether the model is excluded by `EXCLUDED_MODELS`.
+    /// Only present (as `true`) when `?include_excluded=true` was requested.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excluded: bool,
 }
 
 fn default_model_object() -> String {

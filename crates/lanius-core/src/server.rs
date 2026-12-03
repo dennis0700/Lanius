@@ -42,7 +42,7 @@ use crate::auth::AuthManager;
 use crate::compat::{self, CompatibilityPipeline};
 use crate::config::Config;
 use crate::error::{GatewayError, Result};
-use crate::model::{ModelInfoCache, ModelResolver};
+use crate::model::{ModelFilter, ModelInfoCache, ModelResolver};
 use crate::truncation::TruncationStore;
 use crate::upstream::KiroHttpClient;
 
@@ -77,8 +77,10 @@ impl AppState {
     // validates required config, sets up the auth manager, seeds the model
     // cache with the built-in fallback list, and kicks off a background
     // task to refresh it from the live Kiro catalog (best-effort; failures
-    // just keep the fallback list).
-    async fn initialize(config: Config) -> Result<Self> {
+    // just keep the fallback list). `model_filter` (already seeded from
+    // `config.excluded_models` by the caller) becomes the resolver's
+    // exclusion filter, so its owner can change it while the server runs.
+    async fn initialize(config: Config, model_filter: ModelFilter) -> Result<Self> {
         config.validate_for_listen()?;
         let config = Arc::new(config);
         let auth_manager = Arc::new(AuthManager::new((*config).clone())?);
@@ -106,7 +108,9 @@ impl AppState {
                 }
             });
         }
-        let model_resolver = Arc::new(ModelResolver::from_config((*model_cache).clone(), &config));
+        let model_resolver = Arc::new(
+            ModelResolver::from_config((*model_cache).clone(), &config).with_filter(model_filter),
+        );
         if auth_manager.api_key_count() > 1 {
             // Take keys that ran out of credits (overage disabled) out of
             // load balancing, and put them back once they have credits again.
@@ -145,6 +149,7 @@ impl AppState {
             config: self.config.clone(),
             auth_manager: self.auth_manager.clone(),
             model_cache: self.model_cache.clone(),
+            model_resolver: (*self.model_resolver).clone(),
             truncation_store: (*self.truncation_store).clone(),
             pending_searches: self.pending_searches.clone(),
         }
@@ -553,13 +558,15 @@ pub async fn serve(
         .parse()
         .map_err(|error| GatewayError::Config(format!("invalid server bind address: {error}")))?;
     let listener = tokio::net::TcpListener::bind(address).await?;
-    run(listener, config, shutdown).await
+    let model_filter = ModelFilter::new(&config.excluded_models);
+    run(listener, config, model_filter, shutdown).await
 }
 
 /// Handle to a gateway server started with [`spawn`], allowing the caller to
 /// discover the bound address and later trigger a graceful shutdown.
 pub struct GatewayHandle {
     local_addr: SocketAddr,
+    model_filter: ModelFilter,
     shutdown: Option<oneshot::Sender<()>>,
     join: JoinHandle<Result<()>>,
 }
@@ -585,6 +592,29 @@ impl GatewayHandle {
     /// ```
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+    /// The running server's model exclusion filter, seeded from
+    /// [`Config::excluded_models`]. [`ModelFilter::set`] on it changes which
+    /// models are listed and accepted without a restart.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use lanius_core::server::spawn;
+    /// use lanius_core::Config;
+    ///
+    /// # async fn example() {
+    /// let config = Config {
+    ///     server_port: 0,
+    ///     proxy_api_key: "a-unique-random-secret".into(),
+    ///     ..Config::default()
+    /// };
+    /// let handle = spawn(config).await.expect("spawn failed");
+    /// handle.model_filter().set(["glm-5"]);
+    /// # }
+    /// ```
+    pub fn model_filter(&self) -> &ModelFilter {
+        &self.model_filter
     }
     /// Signals the server to begin a graceful shutdown and awaits its
     /// background task to finish. Safe to call at most once per handle
@@ -650,14 +680,17 @@ pub async fn spawn(config: Config) -> Result<GatewayHandle> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     let local_addr = listener.local_addr()?;
     let (sender, receiver) = oneshot::channel();
+    let model_filter = ModelFilter::new(&config.excluded_models);
+    let filter = model_filter.clone();
     let join = tokio::spawn(async move {
-        run(listener, config, async move {
+        run(listener, config, filter, async move {
             let _ = receiver.await;
         })
         .await
     });
     Ok(GatewayHandle {
         local_addr,
+        model_filter,
         shutdown: Some(sender),
         join,
     })
@@ -671,9 +704,10 @@ pub async fn spawn(config: Config) -> Result<GatewayHandle> {
 async fn run(
     listener: tokio::net::TcpListener,
     config: Config,
+    model_filter: ModelFilter,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let state = AppState::initialize(config).await?;
+    let state = AppState::initialize(config, model_filter).await?;
     let router = app(state);
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(TokioTimer::new())
@@ -740,6 +774,97 @@ mod tests {
             .await
             .unwrap_or_else(|error| panic!("health request failed: {error}"));
         assert_eq!(response.status(), reqwest::StatusCode::OK);
+        handle
+            .shutdown()
+            .await
+            .unwrap_or_else(|error| panic!("shutdown failed: {error}"));
+    }
+
+    #[tokio::test]
+    async fn excluded_models_are_unlisted_rejected_and_updatable_at_runtime() {
+        let config = Config {
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            proxy_api_key: "test-key".into(),
+            kiro_api_key: Some("ksk_test".into()),
+            excluded_models: vec!["glm-*".into()],
+            ..Config::default()
+        };
+        let handle = spawn(config)
+            .await
+            .unwrap_or_else(|error| panic!("spawn failed: {error}"));
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+        let ids = |query: &'static str| {
+            let client = client.clone();
+            let url = format!("{base}/v1/models{query}");
+            async move {
+                let body: serde_json::Value = client
+                    .get(url)
+                    .bearer_auth("test-key")
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .unwrap_or_else(|error| panic!("models request failed: {error}"))
+                    .json()
+                    .await
+                    .unwrap_or_else(|error| panic!("models body must be JSON: {error}"));
+                body["data"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|item| {
+                                (
+                                    item["id"].as_str().unwrap_or_default().to_string(),
+                                    item["excluded"].as_bool().unwrap_or(false),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            }
+        };
+
+        let listed = ids("").await;
+        assert!(!listed.iter().any(|(id, _)| id == "glm-5"), "{listed:?}");
+        assert!(listed.iter().any(|(id, _)| id == "claude-opus-5"));
+        let all = ids("?include_excluded=true").await;
+        assert!(all.contains(&("glm-5".to_string(), true)), "{all:?}");
+
+        let rejections = [
+            (
+                "/v1/chat/completions",
+                json!({"model": "glm-5", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            ("/v1/responses", json!({"model": "glm-5", "input": "hi"})),
+            (
+                "/v1/messages",
+                json!({"model": "glm-5", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        ];
+        for (path, body) in &rejections {
+            let response = client
+                .post(format!("{base}{path}"))
+                .bearer_auth("test-key")
+                .json(body)
+                .send()
+                .await
+                .unwrap_or_else(|error| panic!("{path} request failed: {error}"));
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{path}"
+            );
+            let text = response.text().await.unwrap_or_default();
+            assert!(text.contains("disabled"), "{path}: {text}");
+        }
+
+        handle.model_filter().set(["claude-opus-5"]);
+        let listed = ids("").await;
+        assert!(listed.iter().any(|(id, _)| id == "glm-5"), "{listed:?}");
+        assert!(!listed.iter().any(|(id, _)| id == "claude-opus-5"));
+
         handle
             .shutdown()
             .await

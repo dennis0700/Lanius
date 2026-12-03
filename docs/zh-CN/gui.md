@@ -66,6 +66,8 @@ ui/              Slint UI definitions (.slint files)
 
 `ui/views/` 中每个主要 UI 区域（设置、模型、侧边栏、通用控件）各有一个 `.slint` 文件；`ui/generated/tr.slint` 是生成的翻译表，与 `tr_generated.rs` 配合使用。
 
+模型页的每一行都有一个启用开关。关闭某个模型会把它的 id 加入 `AppConfig::excluded_models`（保存在 `config.json` 中），`build_gateway_config` 再把它作为 `Config::excluded_models` 传给网关。`Controller::set_model_enabled` 同时通过 `GatewayHandle::model_filter` 把改动应用到正在运行的网关，因此不需要重启。模型页请求的是 `/v1/models?include_excluded=true`，所以被排除的模型仍然显示，可以重新打开。在 `excluded_models` 中手写的 `*` 模式依然有效；开关只会添加和删除精确的 id。
+
 ## i18n
 
 `i18n.rs`/`tr_generated.rs` 提供翻译后的字符串，同时推送到 Slint 的 `Tr` 全局对象（绑定到 UI 中）和托盘菜单标签。`crates/lanius-gui/i18n/{en,zh}.json` 是翻译源文件；`tr_generated.rs` 由它们生成（生成步骤见该 crate 的构建工具），且必须保持同步。任一语言中存在的每个键，至少都必须在 `en.json` 中存在，因为英文是缺失翻译时的回退语言。

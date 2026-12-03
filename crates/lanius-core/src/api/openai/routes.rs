@@ -18,7 +18,7 @@
 use axum::{
     Json, Router,
     body::Body,
-    extract::{State, rejection::JsonRejection},
+    extract::{Query, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -142,15 +142,31 @@ async fn health() -> Json<Value> {
     }))
 }
 
+/// Query parameters accepted by `GET /v1/models`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct ModelsQuery {
+    /// Lanius extension: also list models excluded by `EXCLUDED_MODELS`,
+    /// flagged with `"excluded": true` (used by the desktop app).
+    #[serde(default)]
+    include_excluded: bool,
+}
+
 /// `GET /v1/models` — lists models currently available to this gateway
 /// (as resolved by [`ModelResolver`]), requires a valid bearer token.
-async fn models(State(state): State<OpenAiState>, headers: HeaderMap) -> Response {
+async fn models(
+    State(state): State<OpenAiState>,
+    headers: HeaderMap,
+    Query(query): Query<ModelsQuery>,
+) -> Response {
     if let Err(response) = authorize(&headers, &state.config.proxy_api_key) {
         return *response;
     }
-    let data = state
-        .model_resolver
-        .get_available_model_details()
+    let details = if query.include_excluded {
+        state.model_resolver.get_all_model_details()
+    } else {
+        state.model_resolver.get_available_model_details()
+    };
+    let data = details
         .into_iter()
         .map(|details| OpenAIModel {
             id: details.id,
@@ -162,6 +178,7 @@ async fn models(State(state): State<OpenAiState>, headers: HeaderMap) -> Respons
                 details.rate_multiplier,
             ),
             supports_thinking: details.supports_thinking,
+            excluded: details.excluded,
         })
         .collect();
     Json(ModelList {
@@ -211,6 +228,9 @@ async fn chat_completions(
         Ok(_) => return validation_error("messages must contain at least one message"),
         Err(rejection) => return validation_error(&rejection.to_string()),
     };
+    if let Err(error) = state.model_resolver.ensure_allowed(&request.model) {
+        return gateway_error_response(error);
+    }
 
     let original_model = request.model.clone();
     let original_messages = messages_to_values(&request.messages);

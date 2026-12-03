@@ -46,7 +46,7 @@ use crate::compat::ToolNameAliases;
 use crate::config::Config;
 use crate::convert::anthropic_to_kiro;
 use crate::error::{GatewayError, Result};
-use crate::model::ModelInfoCache;
+use crate::model::{ModelInfoCache, ModelResolver};
 use crate::tokenizer::estimate_request_tokens;
 use crate::truncation::{
     TruncationStore, generate_truncation_user_message, prepend_tool_recovery_notice,
@@ -55,8 +55,9 @@ use crate::upstream::KiroHttpClient;
 use crate::utils::{HashableMessage, generate_conversation_id, hash_affinity_key};
 
 /// Shared axum state for the Anthropic routes: gateway config, the shared
-/// [`AuthManager`] and model catalog cache, and the truncation-recovery
-/// store shared across requests in the same process.
+/// [`AuthManager`] and model catalog cache, the [`ModelResolver`] used to
+/// reject excluded models, and the truncation-recovery store shared across
+/// requests in the same process.
 #[derive(Clone)]
 pub struct AnthropicState {
     /// Effective gateway configuration.
@@ -65,6 +66,8 @@ pub struct AnthropicState {
     pub auth_manager: Arc<AuthManager>,
     /// Cached model catalog (ids, context limits, reasoning capabilities).
     pub model_cache: Arc<ModelInfoCache>,
+    /// Model resolver; only its exclusion filter is consulted here.
+    pub model_resolver: ModelResolver,
     /// Recovery records for upstream tool-call/content truncation.
     pub truncation_store: TruncationStore,
     /// Searches made alongside client tool calls, awaiting the follow-up
@@ -107,6 +110,9 @@ async fn messages(
     }
     if request.messages.is_empty() {
         return empty_messages_response();
+    }
+    if let Err(error) = state.model_resolver.ensure_allowed(&request.model) {
+        return gateway_error_response(&error);
     }
     apply_truncation_recovery(&mut request, &state.truncation_store, &state.config);
     let conversation_id = conversation_id(&request);
@@ -877,6 +883,7 @@ mod tests {
                 AuthManager::new((*config).clone()).expect("auth manager must construct"),
             ),
             model_cache: Arc::new(ModelInfoCache::default()),
+            model_resolver: ModelResolver::from_config(ModelInfoCache::default(), &config),
             config,
             truncation_store: TruncationStore::default(),
             pending_searches: PendingSearches::default(),

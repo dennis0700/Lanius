@@ -7,12 +7,14 @@ import { Tr } from "../generated/tr.slint";
 import { Panel, IconButton } from "common.slint";
 import { ModelRow } from "../types.slint";
 import { HintState } from "../slintcn/components/tooltip.slint";
+import { Switch } from "../slintcn/components/switch.slint";
 
 export component ModelsView {
     in property <[ModelRow]> models;
     in property <bool> loading;
 
     callback copy-model(string);
+    callback set-model-enabled(string, bool);
 
     property <bool> has-models: root.models.length > 0;
     property <bool> is-loading: root.loading && !root.has-models;
@@ -129,6 +131,7 @@ export component ModelsView {
                                     alignment: center;
                                     horizontal-stretch: 1;
                                     spacing: 2px;
+                                    opacity: model.excluded ? 0.45 : 1.0;
 
                                     Text {
                                         text: model.id;
@@ -188,6 +191,22 @@ export component ModelsView {
                                             font-weight: 600;
                                             vertical-alignment: center;
                                             horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    model-switch := Switch {
+                                        checked: !model.excluded;
+                                        track-width: 36px;
+                                        track-height: 20px;
+                                        thumb-size: 14px;
+                                        accessible-role: switch;
+                                        accessible-label: Tr.model_enabled + " " + model.id;
+                                        accessible-checked: !model.excluded;
+                                        toggled(value) => {
+                                            root.set-model-enabled(model.id, value);
                                         }
                                     }
                                 }

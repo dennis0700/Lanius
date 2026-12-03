@@ -45,6 +45,15 @@
 
 `get_available_models` 取在线目录的 id、隐藏模型映射的 id 以及所有已配置别名名称的并集，再减去 `hidden_from_list` 中的条目，然后排序。别名名称总会显示，即便其解析目标是隐藏的，因为别名才是客户端应当使用的名称。`get_available_model_details` 在此基础上补充每个模型缓存中的 `description`/`rateMultiplier`（对于没有对应缓存行的纯别名条目为 `None`）以及 `supports_thinking`。
 
+## 排除模型
+
+`ModelFilter`（`model/filter.rs`）保存 `EXCLUDED_MODELS` 中的模式。`hidden_from_list` 只是把模型从列表中隐藏，而被排除的模型还会被拒绝：每个请求处理函数都会先对请求的模型调用 `ModelResolver::ensure_allowed`，命中时返回 `400`，消息为 `model '<name>' is disabled on this gateway`。
+
+- 模式可以是精确名称，也可以是 `*` 匹配任意字符序列的通配模式。模式和模型名都会经过 `normalize_model_name`、转为小写，并把点替换为短横线，所以 `claude-sonnet-4-*` 能匹配 `claude-sonnet-4.6`。
+- `get_available_models` 在加入别名之后去掉被排除的 id。别名本身的名称或其目标匹配时，该别名也会被去掉。
+- `GET /v1/models?include_excluded=true`（Lanius 扩展）会同时列出被排除的模型，并带上 `"excluded": true`；桌面应用用它为每个模型显示开关。
+- `ModelFilter` 的克隆共享同一份模式列表。`GatewayHandle::model_filter` 暴露运行中服务器的过滤器，嵌入方（桌面应用）可以不重启就修改它。
+
 ## 原生 reasoning/thinking（`model::reasoning`）
 
 Kiro 的 `ListAvailableModels` 响应会通过 `additionalModelRequestFieldsSchema` 描述每个模型接受哪些额外的请求字段。有两类模型在这里暴露了原生 reasoning：

@@ -12,10 +12,12 @@
 //! field.
 
 mod cache;
+mod filter;
 mod reasoning;
 mod resolver;
 
 pub use cache::ModelInfoCache;
+pub use filter::ModelFilter;
 pub use reasoning::{
     EffortLevel, ReasoningCapability, ReasoningProtocol, ReasoningRequest, THINKING_WITHOUT_SCHEMA,
     returns_visible_thinking,

@@ -79,6 +79,15 @@ Non-streaming requests additionally use a fixed 300s total timeout and a
 | `DEBUG_MODE` | `off` | `off` \| `errors` \| `all` — extra internal debug logging/dumping. Case-insensitive; unrecognized values fall back to `off`. |
 | `DEBUG_DIR` | `debug_logs` | Directory debug dumps are written to when `DEBUG_MODE` is enabled. |
 
+## Excluding models
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EXCLUDED_MODELS` | unset | Comma-separated model names or `*` patterns to turn off, e.g. `EXCLUDED_MODELS="qwen3-*,glm-5,claude-opus-4.5"`. Excluded models are left out of `GET /v1/models` and `lanius models`, and requests for them on `/v1/chat/completions`, `/v1/responses` and `/v1/messages` get `400`. Matching is case-insensitive and runs on the normalized name, so `claude-sonnet-4-6`, `claude-sonnet-4.6` and `claude-sonnet-4-6-20260101` are the same model. An alias is excluded when its own name or its target matches. |
+
+Example: `EXCLUDED_MODELS="gpt-*,deepseek-3.2" lanius`. See
+[model-catalog.md](model-catalog.md#excluded-models) for the matching rules.
+
 ## Model aliases and hiding
 
 `model_aliases` and `hidden_from_list` are not currently environment

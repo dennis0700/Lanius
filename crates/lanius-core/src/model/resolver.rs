@@ -19,9 +19,11 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::cache::ModelInfoCache;
+use super::filter::ModelFilter;
 use super::reasoning::returns_visible_thinking;
 use crate::auth::AuthManager;
 use crate::config::{Config, default_hidden_from_list, default_model_aliases};
+use crate::error::{GatewayError, Result};
 use crate::upstream::KiroHttpClient;
 
 /// Result of resolving a client-supplied model name to a concrete Kiro model
@@ -59,6 +61,9 @@ pub struct ModelDetails {
     /// reasoning effort but Kiro never returns their reasoning text, so they
     /// report `false`.
     pub supports_thinking: bool,
+    /// Whether the model matches an `EXCLUDED_MODELS` pattern. Only ever
+    /// `true` in [`ModelResolver::get_all_model_details`].
+    pub excluded: bool,
 }
 
 /// Resolves client-facing model names to Kiro model ids using a shared model
@@ -72,6 +77,7 @@ pub struct ModelResolver {
     hidden_models: HashMap<String, String>,
     aliases: HashMap<String, String>,
     hidden_from_list: HashSet<String>,
+    filter: ModelFilter,
 }
 
 impl ModelResolver {
@@ -103,11 +109,40 @@ impl ModelResolver {
             hidden_models,
             aliases,
             hidden_from_list: hidden_from_list.into_iter().collect(),
+            filter: ModelFilter::default(),
         }
     }
 
-    /// Creates a resolver using the alias table and hidden-from-list
-    /// configured in `config`, with no hidden-model mapping. This is the
+    /// Replaces this resolver's exclusion filter. The resolver keeps the
+    /// given handle, so later [`ModelFilter::set`] calls on any clone of it
+    /// take effect immediately.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lanius_core::model::{ModelFilter, ModelInfoCache, ModelResolver};
+    /// use serde_json::json;
+    ///
+    /// let cache = ModelInfoCache::default();
+    /// cache.update(vec![json!({"modelId": "glm-5"})]);
+    /// let filter = ModelFilter::default();
+    /// let resolver = ModelResolver::with_defaults(cache).with_filter(filter.clone());
+    /// filter.set(["glm-5"]);
+    /// assert!(!resolver.get_available_models().contains(&"glm-5".to_string()));
+    /// ```
+    pub fn with_filter(mut self, filter: ModelFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// The exclusion filter this resolver consults.
+    pub fn filter(&self) -> &ModelFilter {
+        &self.filter
+    }
+
+    /// Creates a resolver using the alias table, hidden-from-list and
+    /// excluded-model patterns configured in `config`, with no hidden-model
+    /// mapping. This is the
     /// standard constructor used by `crate::server::AppState::initialize`.
     ///
     /// # Examples
@@ -127,6 +162,7 @@ impl ModelResolver {
             config.model_aliases.clone(),
             config.hidden_from_list.clone(),
         )
+        .with_filter(ModelFilter::new(&config.excluded_models))
     }
 
     /// Creates a resolver using the built-in default alias table and
@@ -208,7 +244,8 @@ impl ModelResolver {
     /// Returns the sorted list of model ids that should be advertised to
     /// clients: the cached catalog plus hidden-model ids, minus anything in
     /// the hide-from-list, plus all configured alias names (which are always
-    /// shown even if their target is hidden).
+    /// shown even if their target is hidden), minus anything matching the
+    /// exclusion filter (see [`is_excluded`](Self::is_excluded)).
     ///
     /// # Examples
     ///
@@ -222,6 +259,17 @@ impl ModelResolver {
     /// assert!(resolver.get_available_models().contains(&"claude-sonnet-4.5".to_string()));
     /// ```
     pub fn get_available_models(&self) -> Vec<String> {
+        self.listed_models()
+            .into_iter()
+            .filter(|(_, excluded)| !excluded)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// The sorted advertised ids before exclusion, each paired with whether
+    /// it is excluded. An alias counts as excluded when its own name or its
+    /// target matches the filter.
+    fn listed_models(&self) -> Vec<(String, bool)> {
         let mut models: HashSet<String> = self.cache.get_all_model_ids().into_iter().collect();
         models.extend(self.hidden_models.keys().cloned());
         models.retain(|model| !self.hidden_from_list.contains(model));
@@ -229,6 +277,57 @@ impl ModelResolver {
         let mut models: Vec<String> = models.into_iter().collect();
         models.sort();
         models
+            .into_iter()
+            .map(|model| {
+                let excluded = self.is_excluded(&model);
+                (model, excluded)
+            })
+            .collect()
+    }
+
+    /// Whether `model` (as a client would request it) matches the exclusion
+    /// filter, either directly or through the alias it names.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lanius_core::model::{ModelFilter, ModelInfoCache, ModelResolver};
+    ///
+    /// let resolver = ModelResolver::with_defaults(ModelInfoCache::default())
+    ///     .with_filter(ModelFilter::new(["auto"]));
+    /// // The default alias `auto-kiro` points at `auto`.
+    /// assert!(resolver.is_excluded("auto-kiro"));
+    /// assert!(!resolver.is_excluded("claude-opus-5"));
+    /// ```
+    pub fn is_excluded(&self, model: &str) -> bool {
+        if self.filter.is_excluded(model) {
+            return true;
+        }
+        self.aliases
+            .get(model)
+            .is_some_and(|target| self.filter.is_excluded(target))
+    }
+
+    /// Rejects a request for an excluded model with
+    /// [`GatewayError::InvalidRequest`] (HTTP 400).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lanius_core::model::{ModelFilter, ModelInfoCache, ModelResolver};
+    ///
+    /// let resolver = ModelResolver::with_defaults(ModelInfoCache::default())
+    ///     .with_filter(ModelFilter::new(["glm-*"]));
+    /// assert!(resolver.ensure_allowed("glm-5").is_err());
+    /// assert!(resolver.ensure_allowed("claude-opus-5").is_ok());
+    /// ```
+    pub fn ensure_allowed(&self, model: &str) -> Result<()> {
+        if self.is_excluded(model) {
+            return Err(GatewayError::InvalidRequest(format!(
+                "model '{model}' is disabled on this gateway"
+            )));
+        }
+        Ok(())
     }
 
     /// Like [`get_available_models`](Self::get_available_models), but
@@ -253,30 +352,63 @@ impl ModelResolver {
     pub fn get_available_model_details(&self) -> Vec<ModelDetails> {
         self.get_available_models()
             .into_iter()
-            .map(|id| {
-                let cached = self.cache.get(&id);
-                let description = cached
-                    .as_ref()
-                    .and_then(|model| model.get("description"))
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string);
-                let rate_multiplier = cached
-                    .as_ref()
-                    .and_then(|model| model.get("rateMultiplier"))
-                    .and_then(|value| value.as_f64());
-                let internal_id = self.resolve(&id).internal_id;
-                let supports_thinking = returns_visible_thinking(
-                    &internal_id,
-                    self.cache.reasoning_capability(&internal_id).as_ref(),
-                );
-                ModelDetails {
-                    id,
-                    description,
-                    rate_multiplier,
-                    supports_thinking,
-                }
-            })
+            .map(|id| self.model_details(id, false))
             .collect()
+    }
+
+    /// Like [`get_available_model_details`](Self::get_available_model_details),
+    /// but also includes excluded models, flagged with
+    /// [`ModelDetails::excluded`]. Used by the desktop app so it can offer
+    /// to re-enable them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lanius_core::model::{ModelFilter, ModelInfoCache, ModelResolver};
+    /// use serde_json::json;
+    /// use std::collections::HashMap;
+    ///
+    /// let cache = ModelInfoCache::default();
+    /// cache.update(vec![json!({"modelId": "a"}), json!({"modelId": "b"})]);
+    /// let resolver = ModelResolver::new(cache, HashMap::new(), HashMap::new(), Vec::new())
+    ///     .with_filter(ModelFilter::new(["b"]));
+    /// let flags: Vec<(String, bool)> = resolver
+    ///     .get_all_model_details()
+    ///     .into_iter()
+    ///     .map(|details| (details.id, details.excluded))
+    ///     .collect();
+    /// assert_eq!(flags, vec![("a".into(), false), ("b".into(), true)]);
+    /// ```
+    pub fn get_all_model_details(&self) -> Vec<ModelDetails> {
+        self.listed_models()
+            .into_iter()
+            .map(|(id, excluded)| self.model_details(id, excluded))
+            .collect()
+    }
+
+    fn model_details(&self, id: String, excluded: bool) -> ModelDetails {
+        let cached = self.cache.get(&id);
+        let description = cached
+            .as_ref()
+            .and_then(|model| model.get("description"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
+        let rate_multiplier = cached
+            .as_ref()
+            .and_then(|model| model.get("rateMultiplier"))
+            .and_then(|value| value.as_f64());
+        let internal_id = self.resolve(&id).internal_id;
+        let supports_thinking = returns_visible_thinking(
+            &internal_id,
+            self.cache.reasoning_capability(&internal_id).as_ref(),
+        );
+        ModelDetails {
+            id,
+            description,
+            rate_multiplier,
+            supports_thinking,
+            excluded,
+        }
     }
 
     /// Filters [`get_available_models`](Self::get_available_models) to ids
@@ -901,6 +1033,78 @@ mod tests {
                     .all(|model| model.to_ascii_lowercase().contains(family))
             );
         }
+    }
+
+    #[test]
+    fn excluded_models_are_unlisted_and_rejected_including_through_aliases() {
+        let resolver = ModelResolver::new(
+            cache(),
+            HashMap::new(),
+            HashMap::from([
+                ("auto-kiro".to_string(), "auto".to_string()),
+                ("fast".to_string(), "claude-haiku-4-5".to_string()),
+            ]),
+            vec!["auto".to_string()],
+        )
+        .with_filter(ModelFilter::new(["claude-haiku-*", "claude-opus-4.5"]));
+
+        let models = resolver.get_available_models();
+        for gone in ["claude-haiku-4.5", "claude-opus-4.5", "fast"] {
+            assert!(
+                !models.contains(&gone.to_string()),
+                "{gone} must be unlisted"
+            );
+        }
+        assert!(models.contains(&"claude-sonnet-4.5".to_string()));
+        assert!(models.contains(&"auto-kiro".to_string()));
+
+        for rejected in ["claude-haiku-4-5", "claude-opus-4-5-20251101", "fast"] {
+            let error = resolver
+                .ensure_allowed(rejected)
+                .expect_err("excluded model must be rejected");
+            assert_eq!(error.http_status(), 400, "{rejected}");
+        }
+        assert!(resolver.ensure_allowed("claude-sonnet-4-5").is_ok());
+
+        let all = resolver.get_all_model_details();
+        let flagged: Vec<&str> = all
+            .iter()
+            .filter(|details| details.excluded)
+            .map(|details| details.id.as_str())
+            .collect();
+        assert_eq!(flagged, vec!["claude-haiku-4.5", "claude-opus-4.5", "fast"]);
+        assert_eq!(all.len(), models.len() + flagged.len());
+    }
+
+    #[test]
+    fn filter_updates_apply_to_a_live_resolver() {
+        let filter = ModelFilter::default();
+        let resolver = ModelResolver::new(cache(), HashMap::new(), HashMap::new(), Vec::new())
+            .with_filter(filter.clone());
+        assert!(resolver.ensure_allowed("claude-sonnet-4").is_ok());
+        filter.set(["claude-sonnet-4"]);
+        assert!(resolver.ensure_allowed("claude-sonnet-4").is_err());
+        assert!(
+            resolver.ensure_allowed("claude-sonnet-4.5").is_ok(),
+            "an exact pattern must not match longer ids"
+        );
+    }
+
+    #[test]
+    fn config_constructor_reads_excluded_models() {
+        let config = Config {
+            excluded_models: vec!["glm-*".to_string()],
+            ..Config::default()
+        };
+        let cache = ModelInfoCache::default();
+        cache.load_fallback();
+        let resolver = ModelResolver::from_config(cache, &config);
+        assert!(
+            !resolver
+                .get_available_models()
+                .contains(&"glm-5".to_string())
+        );
+        assert!(resolver.ensure_allowed("glm-5").is_err());
     }
 
     #[test]

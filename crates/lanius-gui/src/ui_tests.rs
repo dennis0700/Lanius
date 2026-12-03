@@ -72,12 +72,14 @@ fn ui_renders_every_view_and_reports_every_callback() {
             rate_text: "1.30x credits".into(),
             description: "Claude Sonnet 4.6 model with 1M context window".into(),
             supports_thinking: true,
+            excluded: false,
         },
         ModelRow {
             id: "claude-opus-4-1".into(),
             rate_text: "2.20x credits".into(),
             description: "Claude Opus 4.1 model with 1M context window".into(),
             supports_thinking: false,
+            excluded: true,
         },
     ];
     ui.set_models(ModelRc::new(VecModel::from(models)));
